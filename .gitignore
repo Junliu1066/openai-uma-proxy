@@ -1,0 +1,11 @@
+/.build/
+/.state/
+/.pool-state/
+/.uma/
+/.*-backup.*/
+/.*-rollback.*/
+/.rollback-*/
+.env
+.env.*
+.DS_Store
+*.log

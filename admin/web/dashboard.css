@@ -1,0 +1,40 @@
+/* The dashboard shares the account console's navy surfaces and teal controls. */
+#dashboard-page { --series-blue:#85b8fb; --inset:16px; font-variant-numeric:tabular-nums; }
+.dash-filters,.dash-metrics,.dash-panels,.pool-counts { display:grid; gap:12px; }
+.dash-filters,.dash-metrics { grid-template-columns:repeat(5,minmax(0,1fr)); }
+.dash-filters { background:var(--rail); border:1px solid var(--line); border-radius:var(--radius); padding:12px var(--inset); }
+.dash-filters label { display:grid; gap:4px; color:var(--muted); font-size:12px; min-width:0; }
+.dash-filters select { font-size:14px; color:var(--text); width:100%; }
+#dash-window,#dash-foot { margin:12px 0; font-size:12px; }
+.dash-metrics>div,.dash-panels>section { min-width:0; background:var(--surface); border:1px solid var(--line); border-radius:12px; padding:var(--inset); }
+.dash-metrics dt { color:var(--muted); }
+.dash-metrics dd { margin:6px 0; font-weight:700; font-size:clamp(19px,1.7vw,28px); line-height:1.2; letter-spacing:-.025em; }
+.dash-metrics>div:nth-child(9) dd { color:var(--accent); }
+.dash-panels { margin-top:16px; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; }
+.dash-panels h2 { margin-bottom:14px; }.dash-panels .heading h2 { margin:0; }
+.dash-wide { grid-column:1/-1; }.dash-table { overflow:auto; max-height:28rem; }
+.dash-table table { min-width:100%; width:100%; font-size:13px; }
+.dash-table th,.dash-table td { padding:10px 8px; text-align:end; }
+.dash-table th:first-child,.dash-table td:first-child,#dash-recent :is(th,td):nth-child(-n+3) { text-align:start; }
+.dash-empty { color:var(--muted); padding:16px 0; }.pool-counts { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.pool-counts dt { color:var(--muted); font-size:12px; }.pool-counts dd { font-weight:650; font-size:20px; }
+.pool-cells { margin-top:12px; display:flex; flex-wrap:wrap; gap:6px; }
+.pool-cells button { display:inline-flex; align-items:center; gap:8px; max-width:100%; overflow-wrap:anywhere; text-align:left; }
+.pool-cells button::before { content:''; flex:none; background:var(--warn); width:9px; height:9px; border-radius:2px; }
+.pool-cells [data-state=ready]::before { background:var(--good); }.pool-cells [data-state=disabled]::before { background:var(--muted); }.pool-cells :is([data-state=error],[data-state=expired])::before { background:var(--error); }
+.pool-info,#quick-result { margin-top:8px; font-size:13px; overflow-wrap:anywhere; }
+.trace { color:var(--accent); padding:4px 0; }.trace[data-tone="1"] { color:var(--series-blue); }.trace[data-tone="2"] { color:var(--warn); }.trace[data-tone="3"] { color:var(--good); }
+.trace-head,.share-row { display:flex; justify-content:space-between; align-items:center; gap:8px; }.trace-head strong,.distribution strong { font-size:13px; overflow-wrap:anywhere; }
+.trace svg { display:block; width:100%; height:44px; border-bottom:1px solid var(--line); }.trace path { stroke:currentColor; stroke-width:1.8px; }.trace circle { fill:currentColor; }
+.dash-panels details { margin-top:8px; }.dash-panels summary { cursor:pointer; color:var(--accent); padding:8px 0; }.distribution { display:grid; gap:14px; }.share-row { display:grid; grid-template-columns:4ch 1fr auto; margin-top:3px; }.share-row progress { width:100%; height:8px; }.share-row span { text-align:right; font-size:12px; }
+.dash-wide .actions a { color:var(--text); background:var(--surface); text-decoration:none; padding:6px 11px; border:1px solid var(--line); border-radius:8px; }.dash-wide .actions a:hover { background:var(--accent-bg); }
+@media(max-width:1150px){ .dash-metrics,.dash-filters { gap:8px; } #dashboard-page { --inset:12px; } }
+@media(max-width:900px){ .dash-metrics,.dash-filters { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media(max-width:680px){ .dash-panels { grid-template-columns:minmax(0,1fr); }.dash-metrics,.dash-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }.rail nav { flex-wrap:wrap; gap:2px; }.rail a { padding:8px; }.rail { gap:8px; }.pool-counts { gap:5px; } #dashboard-page :is(button,select,.actions a,summary) { min-height:44px; } }
+
+#dash-metrics .token-estimate, .distribution .token-estimate { display: block; color: var(--accent); }
+
+.pool-cells button strong, .usage .quota-warning { color:var(--warn); }
+
+#dash-recent :is(th,td) { white-space:nowrap; }
+#dash-recent :is(th,td):nth-child(-n+5) { text-align:start; }

@@ -1,0 +1,58 @@
+import { spawn } from 'node:child_process';
+import { lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const helper = fileURLToPath(new URL('./provision-egress.py', import.meta.url));
+export class ExitError extends Error {}
+export function automatic(root) {
+  const info = lstatSync(join(root, 'auto-egress.json'), { throwIfNoEntry: false });
+  if (!info) return false;
+  if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+    throw new ExitError('自动出口配置须为本人私有文件');
+  }
+  return true;
+}
+
+// The caller holds the account lock. EOF before publication releases all new exits.
+export async function reserveExits(root, rows, ids, publish, { existingOnly = false } = {}) {
+  const python = JSON.parse(readFileSync(join(root, 'auto-egress.json'), 'utf8')).python;
+  const child = spawn(python, [helper, root], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const closed = new Promise(resolve => {
+    child.on('error', () => resolve(-1));
+    child.on('close', resolve);
+  });
+  let pipeError;
+  child.stdin.on('error', error => { pipeError = error; });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const ports = rows.filter(r => r.environment).map(r => r.environment.proxyPort);
+  child.stdin.write(JSON.stringify({ ports, count: ids.length, ids, existingOnly }) + '\n');
+  let committed = false;
+  let reserved = false;
+  try {
+    const line = (await lines.next()).value;
+    if (!line) throw new ExitError(child.pid
+      ? '出口程序提前退出，无法确认临时出口已撤销，请人工核对出口配置和代理服务。'
+      : '出口程序未启动，请检查 Python 和 YAML 依赖');
+    const result = JSON.parse(line);
+    if (result.error) throw Object.assign(new ExitError(result.error), { code: result.code });
+    reserved = true;
+    if (!Array.isArray(result.ports) || new Set(result.ports).size !== ids.length ||
+        result.ports.length !== ids.length || result.ports.some(p => ports.includes(p))) {
+      throw new ExitError('出口分配结果无效');
+    }
+    const value = await publish(result.ports);
+    committed = value === true || value?.status === 'imported';
+    return value;
+  } finally {
+    child.stdin.end(committed ? 'commit\n' : 'cancel\n');
+    const status = await closed;
+    const extra = (await lines.next()).value;
+    if (extra) throw new ExitError(JSON.parse(extra).error);
+    if (committed && (status !== 0 || pipeError)) throw new ExitError('账号已登记，请核对出口服务状态');
+    if (reserved && !committed && (status !== 0 || pipeError)) {
+      throw new ExitError('无法确认临时出口已撤销，请人工核对出口配置和代理服务。');
+    }
+  }
+}

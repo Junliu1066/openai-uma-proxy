@@ -1,0 +1,298 @@
+--- a/internal/runtime/executor/codex_executor_execute.go
++++ b/internal/runtime/executor/codex_executor_execute.go
+@@ -232,6 +232,7 @@
+ 		authLabel = auth.Label
+ 		authType, authValue = auth.AccountInfo()
+ 	}
++	helps.RecordLocalCache(ctx, opts.Headers, httpReq.Header, upstreamBody)
+ 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+ 		URL:       url,
+ 		Method:    http.MethodPost,
+@@ -513,6 +514,7 @@
+ 		authLabel = auth.Label
+ 		authType, authValue = auth.AccountInfo()
+ 	}
++	helps.RecordLocalCache(ctx, opts.Headers, httpReq.Header, upstreamBody)
+ 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+ 		URL:       url,
+ 		Method:    http.MethodPost,
+--- a/internal/runtime/executor/codex_executor_stream.go
++++ b/internal/runtime/executor/codex_executor_stream.go
+@@ -160,6 +160,7 @@
+ 		authLabel = auth.Label
+ 		authType, authValue = auth.AccountInfo()
+ 	}
++	helps.RecordLocalCache(ctx, opts.Headers, httpReq.Header, upstreamBody)
+ 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+ 		URL:       url,
+ 		Method:    http.MethodPost,
+--- /dev/null
++++ b/internal/runtime/executor/helps/local_cache.go
+@@ -0,0 +1,84 @@
++package helps
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/MoeForge/moego/ojson"
++	log "github.com/sirupsen/logrus"
++)
++
++var traceMu sync.Mutex
++var lastTraceWarning time.Time
++
++// Record only keyed fingerprints of the translated HTTP payload, never the payload itself.
++func RecordLocalCache(ctx context.Context, incoming, outgoing http.Header, body []byte) {
++	const header = "X-Local-Cache-At"
++	outgoing.Del(header)
++	dir := os.Getenv("LOCAL_CACHE_TRACE_DIR")
++	if dir == "" {
++		return
++	}
++	at, _ := strconv.ParseInt(incoming.Get(header), 10, 64)
++	secret := APIKeyFromContext(ctx)
++	traceMu.Lock()
++	defer traceMu.Unlock()
++	if secret == "" || !writeCacheTrace(dir, at, secret, body) {
++		if time.Since(lastTraceWarning) > time.Minute {
++			lastTraceWarning = time.Now()
++			log.Warn("local cache diagnostics unavailable")
++		}
++	}
++}
++
++func writeCacheTrace(dir string, at int64, secret string, body []byte) bool {
++	stat, err := os.Lstat(dir)
++	if err != nil || !stat.IsDir() || stat.Mode().Perm() != 0700 || stat.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
++		return false
++	}
++	hash := func(field string) string {
++		value := ojson.GetBytesNoCopy(body, field).Raw
++		if value == "" {
++			return "-"
++		}
++		if field == "input" && len(value) > 4096 {
++			value = value[:4096]
++		}
++		mac := hmac.New(sha256.New, []byte(secret))
++		mac.Write([]byte("local-cache/v1/" + field + "\x00"))
++		mac.Write([]byte(value))
++		return fmt.Sprintf("%x", mac.Sum(nil)[:12])
++	}
++	line := fmt.Sprintf("{\"at\":%d,\"sentAt\":%d,\"key\":\"%s\",\"instructions\":\"%s\",\"tools\":\"%s\",\"input4k\":\"%s\"}\n", at, time.Now().UnixMilli(), hash("prompt_cache_key"), hash("instructions"), hash("tools"), hash("input"))
++	f, err := os.OpenFile(filepath.Join(dir, "cache-trace.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
++	if err != nil {
++		return false
++	}
++	defer func() {
++		if err := f.Close(); err != nil {
++			log.Warn("local cache trace close failed")
++		}
++	}()
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
++		return false
++	}
++	st := info.Sys().(*syscall.Stat_t)
++	if st.Nlink != 1 || st.Uid != uint32(os.Getuid()) {
++		return false
++	}
++	if info.Size()+int64(len(line)) > 1<<20 && f.Truncate(0) != nil {
++		return false
++	}
++	_, err = f.WriteString(line)
++	return err == nil
++}
+--- /dev/null
++++ b/internal/runtime/executor/helps/local_cache_test.go
+@@ -0,0 +1,54 @@
++package helps
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestLocalCacheFile(t *testing.T) {
++	d := t.TempDir()
++	if err := os.Chmod(d, 0700); err != nil {
++		t.Fatal(err)
++	}
++	file := filepath.Join(d, "cache-trace.jsonl")
++	target := filepath.Join(d, "target")
++	if err := os.WriteFile(target, []byte("unchanged"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(target, file); err != nil {
++		t.Fatal(err)
++	}
++	write := func() bool {
++		return writeCacheTrace(d, 42, "test-private-secret", []byte(`{"input":["test-private-message"],"prompt_cache_key":"test-private-key"}`))
++	}
++	if write() {
++		t.Fatal("followed symlink")
++	}
++	if err := os.Remove(file); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Link(target, file); err != nil {
++		t.Fatal(err)
++	}
++	if write() {
++		t.Fatal("accepted hardlink")
++	}
++	if b, err := os.ReadFile(target); err != nil || string(b) != "unchanged" {
++		t.Fatal("modified target")
++	}
++	if err := os.Remove(file); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(file, make([]byte, 1<<20), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if !write() {
++		t.Fatal("write failed")
++	}
++	b, err := os.ReadFile(file)
++	if err != nil || len(b) > 512 || bytes.Contains(b, []byte("test-private")) || !bytes.Contains(b, []byte(`"at":42`)) {
++		t.Fatal("unsafe record")
++	}
++}
+--- a/internal/runtime/executor/codex_executor_auth.go
++++ b/internal/runtime/executor/codex_executor_auth.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"encoding/base64"
+ 	"fmt"
+ 	"net/http"
+ 	"os"
+@@ -56,6 +57,11 @@
+ }
+ 
+ func ensureCodexSIWCCredentialsForRequest(ctx context.Context, auth *cliproxyauth.Auth, apiKey string, clientHeaders ...http.Header) error {
++	if target := os.Getenv("UMA_SELECTED_WORKSPACE"); target != "" {
++		if auth == nil || auth.Metadata["account_id"] != target || !workspaceMatches(apiKey, target) || workspaceBlocked() {
++			return statusErr{code: 401, msg: "workspace mismatch; sign in to the selected workspace"}
++		}
++	}
+ 	if !codexUseSIWC(auth) {
+ 		return nil
+ 	}
+@@ -400,6 +406,9 @@
+ 			if errOuter != nil {
+ 				outerErr = errOuter
+ 			} else if td != nil {
++				if err := validateWorkspaceRefresh(td); err != nil {
++					return nil, err
++				}
+ 				outerRefreshed = true
+ 				auth.Metadata["id_token"] = td.IDToken
+ 				auth.Metadata["access_token"] = td.AccessToken
+@@ -628,3 +637,53 @@
+ 	}
+ 	return false
+ }
++
++// The private launcher pins the selected workspace before starting the executor.
++// Token claims are a consistency check. The provider authenticates the token.
++func workspaceMatches(token, target string) bool {
++	parts := strings.Split(token, ".")
++	if len(parts) != 3 || target == "" {
++		return false
++	}
++	body, err := base64.RawURLEncoding.DecodeString(parts[1])
++	if err != nil {
++		return false
++	}
++	var claims struct {
++		Auth struct {
++			ID   string `json:"chatgpt_account_id"`
++			Plan string `json:"chatgpt_plan_type"`
++		} `json:"https://api.openai.com/auth"`
++	}
++	if json.Unmarshal(body, &claims) != nil || claims.Auth.ID != target {
++		return false
++	}
++	plan := os.Getenv("UMA_SELECTED_PLAN")
++	return plan == "" || strings.EqualFold(plan, claims.Auth.Plan) ||
++		((plan == "team" || plan == "business") && (claims.Auth.Plan == "team" || claims.Auth.Plan == "business"))
++}
++
++func workspaceBlocked() bool {
++	_, err := os.Lstat(os.Getenv("UMA_WORKSPACE_BLOCK"))
++	return !os.IsNotExist(err)
++}
++
++func validateWorkspaceRefresh(td *codexauth.CodexTokenData) error {
++	target := os.Getenv("UMA_SELECTED_WORKSPACE")
++	if target == "" {
++		return nil
++	}
++	if !workspaceBlocked() && td.AccountID == target && workspaceMatches(td.AccessToken, target) &&
++		(td.IDToken == "" || workspaceMatches(td.IDToken, target)) {
++		return nil
++	}
++	// Reject before mutating credentials. A failed refresh must also stop the old
++	// in-memory credential from serving requests until a verified login succeeds.
++	f, err := os.OpenFile(os.Getenv("UMA_WORKSPACE_BLOCK"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++	if err == nil {
++		f.Close()
++	} else if !os.IsExist(err) {
++		return fmt.Errorf("cannot persist workspace restriction: %w", err)
++	}
++	return statusErr{code: 401, msg: "workspace changed during refresh; sign in again"}
++}
+--- /dev/null
++++ b/internal/runtime/executor/selected_workspace_test.go
+@@ -0,0 +1,37 @@
++package executor
++
++import (
++	"context"
++	"encoding/base64"
++	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	"testing"
++)
++
++func TestSelectedWorkspace(t *testing.T) {
++	token := func(id, plan string) string {
++		return "a." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"`+id+`","chatgpt_plan_type":"`+plan+`"}}`)) + ".b"
++	}
++	t.Setenv("UMA_SELECTED_WORKSPACE", "team-a")
++	t.Setenv("UMA_SELECTED_PLAN", "team")
++	t.Setenv("UMA_WORKSPACE_BLOCK", t.TempDir()+"/blocked")
++	good := token("team-a", "team")
++	auth := &cliproxyauth.Auth{Metadata: map[string]any{"account_id": "team-a"}}
++	check := func(key string) error { return ensureCodexSIWCCredentialsForRequest(context.Background(), auth, key) }
++	if check(good) != nil {
++		t.Fatal("matching token rejected")
++	}
++	for _, bad := range []string{"opaque", token("team-b", "team"), token("team-a", "free")} {
++		if check(bad) == nil {
++			t.Fatal("wrong identity accepted")
++		}
++	}
++	td := &codexauth.CodexTokenData{AccountID: "team-a", AccessToken: good, IDToken: good}
++	if validateWorkspaceRefresh(td) != nil {
++		t.Fatal("matching refresh rejected")
++	}
++	td.AccessToken = token("personal", "free")
++	if validateWorkspaceRefresh(td) == nil || !workspaceBlocked() || check(good) == nil {
++		t.Fatal("refresh did not fail closed")
++	}
++}

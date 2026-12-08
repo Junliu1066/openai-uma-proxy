@@ -1,0 +1,8 @@
+{
+  "source": "https://developers.openai.com/api/docs/pricing",
+  "asOf": "2026-12-07",
+  "standardShortUsdPerMillion": {
+    "gpt-6.2-astra": { "input": 8, "cached": 0.4, "output": 40 },
+    "gpt-6.2-sol": { "input": 2, "cached": 0.1, "output": 10 }
+  }
+}

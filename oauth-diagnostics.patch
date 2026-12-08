@@ -1,0 +1,247 @@
+--- a/internal/auth/codex/oauth_server.go
++++ b/internal/auth/codex/oauth_server.go
+@@ -17,6 +17,7 @@
+ // It listens for the authorization code response from the OAuth provider
+ // and captures the necessary parameters to complete the authentication flow.
+ type OAuthServer struct {
++	expectedState string
+ 	// server is the underlying HTTP server instance
+ 	server *http.Server
+ 	// port is the port number on which the server listens
+@@ -62,6 +63,13 @@
+ 	}
+ }
+ 
++// NewBoundOAuthServer ignores unrelated callbacks without consuming this login.
++func NewBoundOAuthServer(port int, state string) *OAuthServer {
++	s := NewOAuthServer(port)
++	s.expectedState = state
++	return s
++}
++
+ // Start starts the OAuth callback server.
+ // It sets up the HTTP handlers for the callback and success endpoints,
+ // and begins listening on the specified port.
+@@ -83,10 +91,10 @@
+ 
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/auth/callback", s.handleCallback)
+ 	mux.HandleFunc("/success", s.handleSuccess)
+ 
+ 	s.server = &http.Server{
+-		Addr:         fmt.Sprintf(":%d", s.port),
++		Addr:         net.JoinHostPort("127.0.0.1", fmt.Sprint(s.port)),
+ 		Handler:      mux,
+ 		ReadTimeout:  10 * time.Second,
+ 		WriteTimeout: 10 * time.Second,
+@@ -173,6 +181,8 @@
+ 		return
+ 	}
+ 
++	w.Header().Set("Cache-Control", "no-store")
++	w.Header().Set("Referrer-Policy", "no-referrer")
+ 	// Extract parameters
+ 	query := r.URL.Query()
+ 	code := query.Get("code")
+@@ -180,8 +190,13 @@
+ 	clientID := strings.TrimSpace(query.Get("client_id"))
+ 	errorParam := query.Get("error")
+ 
++	if s.expectedState != "" && (len(query["state"]) != 1 || state != s.expectedState || len(query["code"]) > 1 || (code == "" && errorParam == "")) {
++		http.Error(w, "链接已失效或不属于当前授权。请返回管理台打开本次授权链接。", http.StatusBadRequest)
++		return
++	}
+ 	// Validate required parameters
+ 	if errorParam != "" {
++		errorParam = SafeOAuthCode(errorParam)
+ 		log.Errorf("OAuth error received: %s", errorParam)
+ 		result := &OAuthResult{
+ 			Error: errorParam,
+@@ -299,7 +314,7 @@
+ // Returns:
+ //   - bool: True if the port is available, false otherwise
+ func (s *OAuthServer) isPortAvailable() bool {
+-	addr := fmt.Sprintf(":%d", s.port)
++	addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(s.port))
+ 	listener, err := net.Listen("tcp", addr)
+ 	if err != nil {
+ 		return false
+--- a/internal/auth/codex/openai_auth.go
++++ b/internal/auth/codex/openai_auth.go
+@@ -148,7 +148,21 @@
+ 	// log.Debugf("Token response: %s", string(body))
+ 
+ 	if resp.StatusCode != http.StatusOK {
+-		return nil, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
++		var rejection struct {
++			Error json.RawMessage `json:"error"`
++		}
++		var code string
++		if json.Unmarshal(body, &rejection) == nil {
++			var detail struct {
++				Code string `json:"code"`
++			}
++			if json.Unmarshal(rejection.Error, &detail) == nil {
++				code = detail.Code
++			} else {
++				_ = json.Unmarshal(rejection.Error, &code)
++			}
++		}
++		return nil, &TokenExchangeHTTPError{Status: resp.StatusCode, Code: SafeOAuthCode(code)}
+ 	}
+ 
+ 	// Parse token response
+--- a/internal/auth/codex/errors.go
++++ b/internal/auth/codex/errors.go
+@@ -5,6 +5,27 @@
+ 	"fmt"
+ 	"net/http"
+ )
++
++// TokenExchangeHTTPError retains only safe, structured diagnostic data.
++type TokenExchangeHTTPError struct {
++	Status int
++	Code   string
++}
++
++func (e *TokenExchangeHTTPError) Error() string {
++	return fmt.Sprintf("token exchange failed with status %d (%s)", e.Status, e.Code)
++}
++
++func (e *AuthenticationError) Unwrap() error { return e.Cause }
++
++func SafeOAuthCode(code string) string {
++	switch code {
++	case "unsupported_country_region_territory", "access_denied", "invalid_grant", "invalid_request", "invalid_client", "unauthorized_client", "server_error", "temporarily_unavailable", "no_code", "no_state":
++		return code
++	default:
++		return "unknown"
++	}
++}
+ 
+ // OAuthError represents an OAuth-specific error.
+ type OAuthError struct {
+--- a/internal/cmd/openai_login.go
++++ b/internal/cmd/openai_login.go
+@@ -9,7 +9,6 @@
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+ 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+-	log "github.com/sirupsen/logrus"
+ )
+ 
+ // LoginOptions contains options for the login processes.
+@@ -55,21 +54,21 @@
+ 		Prompt:       promptFn,
+ 	}
+ 
+-	_, savedPath, err := manager.Login(context.Background(), "codex", cfg, authOpts)
++	record, savedPath, err := manager.Login(context.Background(), "codex", cfg, authOpts)
+ 	if err != nil {
+-		if authErr, ok := errors.AsType[*codex.AuthenticationError](err); ok {
+-			log.Error(codex.GetUserFriendlyMessage(authErr))
+-			if authErr.Type == codex.ErrPortInUse.Type {
+-				os.Exit(codex.ErrPortInUse.Code)
+-			}
+-			return
++		diagnostic := codexLoginDiagnostic(err)
++		if record != nil {
++			diagnostic = "Codex OAuth: stage=persistence code=save_failed"
+ 		}
+-		fmt.Printf("Codex authentication failed: %v\n", err)
++		fmt.Fprintln(os.Stderr, diagnostic)
++		if authErr, ok := errors.AsType[*codex.AuthenticationError](err); ok && authErr.Type == codex.ErrPortInUse.Type {
++			os.Exit(codex.ErrPortInUse.Code)
++		}
+ 		return
+ 	}
+ 
+ 	if savedPath != "" {
+-		fmt.Printf("Authentication saved to %s\n", savedPath)
++		fmt.Println("UMA_OAUTH saved")
+ 	}
+ 	fmt.Println("Codex authentication successful!")
+ }
+--- /dev/null
++++ b/internal/cmd/openai_login_diagnostic.go
+@@ -0,0 +1,45 @@
++package cmd
++
++import (
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"net"
++	"syscall"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
++)
++
++func codexLoginDiagnostic(err error) string {
++	if rejected, ok := errors.AsType[*codex.TokenExchangeHTTPError](err); ok {
++		return fmt.Sprintf("Codex OAuth: stage=token_exchange http=%d code=%s", rejected.Status, codex.SafeOAuthCode(rejected.Code))
++	}
++	if authErr, ok := errors.AsType[*codex.AuthenticationError](err); ok {
++		switch authErr.Type {
++		case "invalid_state", "invalid_callback":
++			return "Codex OAuth: stage=callback code=" + authErr.Type
++		case "callback_timeout":
++			return "Codex OAuth: stage=callback code=callback_timeout"
++		case "port_in_use", "server_start_failed":
++			return "Codex OAuth: stage=callback_listener code=" + authErr.Type
++		case "code_exchange_failed":
++			if errors.Is(err, syscall.ECONNREFUSED) {
++				return "Codex OAuth: stage=token_exchange code=connection_refused"
++			}
++			if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
++				return "Codex OAuth: stage=token_exchange code=tls_failed"
++			}
++			if _, ok := errors.AsType[*net.DNSError](err); ok {
++				return "Codex OAuth: stage=token_exchange code=dns_failed"
++			}
++			if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
++				return "Codex OAuth: stage=token_exchange code=timeout"
++			}
++			return "Codex OAuth: stage=token_exchange code=request_or_response_failed"
++		}
++	}
++	if oauthErr, ok := errors.AsType[*codex.OAuthError](err); ok {
++		return "Codex OAuth: stage=callback code=" + codex.SafeOAuthCode(oauthErr.Code)
++	}
++	return "Codex OAuth: stage=login_or_persistence code=unclassified"
++}
+--- a/sdk/auth/codex.go
++++ b/sdk/auth/codex.go
+@@ -65,7 +65,7 @@
+ 		return nil, fmt.Errorf("codex state generation failed: %w", err)
+ 	}
+ 
+-	oauthServer := codex.NewOAuthServer(callbackPort)
++	oauthServer := codex.NewBoundOAuthServer(callbackPort, state)
+ 	if err = oauthServer.Start(); err != nil {
+ 		if strings.Contains(err.Error(), "already in use") {
+ 			return nil, codex.NewAuthenticationError(codex.ErrPortInUse, err)
+@@ -162,7 +162,7 @@
+ 			manualInputErrCh = nil
+ 			parsed, errParse := misc.ParseOAuthCallback(input)
+ 			if errParse != nil {
+-				return nil, errParse
++				return nil, codex.NewAuthenticationError(&codex.AuthenticationError{Type: "invalid_callback"}, errParse)
+ 			}
+ 			if parsed == nil {
+ 				continue
+@@ -187,12 +187,13 @@
+ 		return nil, codex.NewAuthenticationError(codex.ErrInvalidState, fmt.Errorf("state mismatch"))
+ 	}
+ 
+-	log.Debug("Codex authorization code received; exchanging for tokens")
++	fmt.Println("UMA_OAUTH exchanging")
+ 
+ 	authBundle, err := authSvc.ExchangeCodeForTokens(ctx, result.Code, pkceCodes)
+ 	if err != nil {
+ 		return nil, codex.NewAuthenticationError(codex.ErrCodeExchangeFailed, err)
+ 	}
+ 
++	fmt.Println("UMA_OAUTH preparing_record")
+ 	return a.buildAuthRecord(authSvc, authBundle)
+ }

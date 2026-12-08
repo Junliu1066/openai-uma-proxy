@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>仪表盘 · Codex 网关</title><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/dashboard.css"><link rel="stylesheet" href="/account-switcher.css"><script type="module" src="/app.js"></script></head>
+<body class="locked">
+<section id="signin" aria-labelledby="signin-title">
+  <form id="signin-form">
+    <h1 id="signin-title">登录 Codex 网关</h1>
+    <p class="muted">仅限本机访问。登录后，此浏览器可保持登录 30 天。</p>
+    <label for="admin-password">管理密码</label>
+    <input id="admin-password" name="password" type="password" autocomplete="current-password" required>
+    <button class="primary" id="signin-submit" disabled>登录管理台</button>
+    <p id="signin-status" role="status">正在检查登录状态…</p>
+  </form>
+</section>
+<aside class="rail"><strong><b>◈</b> Codex 网关</strong><small>AI API 管理平台</small><nav aria-label="主导航"><a id="dashboard-nav" href="#dashboard" aria-current="page">▦　仪表盘</a><a id="switcher-nav" href="#account-switcher">⇄　账号切换器</a><a id="accounts-nav" href="#account-page">♙　账号管理</a><a id="credentials-nav" href="#credentials">⚿　密码与 2FA</a><a id="groups-nav" href="#group-management">⊞　分组管理</a></nav></aside>
+<main>
+  <header class="top"><h1 id="accounts-title">仪表盘</h1><div class="actions"><div id="service-control" class="actions" hidden><span id="gateway-state"></span><button id="gateway-action" type="button">启动网关</button><button id="pool-open" type="button">号池 API 密钥</button></div><button id="close-admin" type="button" title="退出登录，后台反代继续运行">退出管理台</button></div></header>
+  <div class="content">
+    <p id="status" role="status">正在连接管理服务…</p>
+    <div id="console" hidden>
+      <section id="credentials-page" hidden>
+        <div class="toolbar"><input id="vault-search" type="search" aria-label="搜索邮箱" placeholder="搜索邮箱">
+          <span id="vault-clock"></span><div class="actions"><button id="vault-refresh">刷新</button><button class="primary" id="vault-import">批量导入</button></div>
+        </div>
+        <p id="vault-status" role="status"></p>
+        <div class="scroll"><table aria-label="登录凭据"><thead><tr><th>邮箱</th><th>密码</th><th>2FA 验证码</th><th>操作</th></tr></thead><tbody id="vault-rows"></tbody></table></div>
+        <dialog id="vault-dialog" aria-labelledby="vault-title">
+          <form autocomplete="off">
+            <h2 id="vault-title"></h2>
+            <label id="vault-batch">按邮箱、密码、2FA 密钥的顺序粘贴。支持横线、竖线、逗号、空格或制表符分隔。每个账号另起一行，密钥可换行。
+              <textarea rows="7" spellcheck="false" autocapitalize="off"></textarea>
+            </label>
+            <div id="vault-fields">
+              <label>邮箱<input type="email" autocomplete="off"></label>
+              <label>新密码<input type="password" autocomplete="new-password" placeholder="留空保留原密码"></label>
+              <label>新 2FA 密钥<input type="password" autocomplete="new-password" placeholder="留空保留原密钥"></label>
+            </div>
+            <p role="alert"></p>
+            <div class="actions"><button type="button">取消</button><button class="primary" type="submit">保存</button></div>
+          </form>
+        </dialog>
+      </section>
+      <section id="dashboard-page" aria-label="网关仪表盘">
+        <div class="heading"><h2>运行概览</h2><div class="actions"><small id="dash-sync" role="status">正在读取统计…</small><button id="dash-refresh">刷新仪表盘</button></div></div>
+        <div id="dash-filters" class="dash-filters"><label>时间范围<select id="dash-range"><option value="today">今日</option><option value="yesterday">昨日</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option></select></label><label>统计粒度<select id="dash-grain"><option value="hour">按小时</option><option value="day">按天</option></select></label><label>平台<select id="dash-platform"><option value="">全部平台</option></select></label><label>分组<select id="dash-group"><option value="">全部分组</option></select></label><label>模型<select id="dash-model"><option value="">全部模型</option></select></label></div>
+        <p id="dash-window" class="muted"></p><dl id="dash-metrics" class="dash-metrics"></dl>
+        <div class="dash-panels">
+          <section><h2>平台使用统计</h2><div id="dash-platforms"></div></section>
+          <section><h2>账号池状态</h2><div id="dash-pool"></div></section>
+          <section><h2>模型分布</h2><div id="dash-models"></div></section>
+          <section><h2>Token 使用趋势</h2><div id="dash-tokens"></div></section>
+          <section><h2>Token 流速趋势</h2><div id="dash-speed"></div></section>
+          <section><h2>请求趋势</h2><div id="dash-requests"></div></section>
+          <section class="dash-wide"><div class="heading"><h2>最近使用记录</h2><small>最近 10 条</small></div><div id="dash-recent"></div></section>
+          <section class="dash-wide"><h2>快捷操作</h2><div class="actions"><button id="quick-add">添加账号</button><a href="#group-management">分组管理</a><button id="quick-key">号池 API 密钥</button><button id="quick-copy">复制 API 地址</button><button id="quick-gateway">查看网关运行状态</button></div><p id="quick-result" role="status"></p></section>
+        </div><p id="dash-foot" class="muted">历史统计从采集启用后开始累计；— 表示没有可用测量值。</p>
+      </section>
+      <section id="account-switcher" class="switcher" aria-labelledby="accounts-title" hidden>
+        <div class="switcher-toolbar">
+          <div class="switcher-filters">
+            <input id="switcher-search" type="search" aria-label="搜索账号" placeholder="搜索邮箱或账号别名">
+            <select id="switcher-plan" aria-label="套餐"><option value="">全部套餐</option></select>
+            <select id="switcher-tag" aria-label="标签"><option value="*">全部标签</option></select>
+            <select id="switcher-sort" aria-label="额度排序">
+              <option value="">默认排序</option>
+              <option value="fiveHour">5 小时剩余额度从高到低</option>
+              <option value="week">每周剩余额度从高到低</option>
+            </select>
+          </div>
+          <div class="switcher-buttons">
+            <button id="switcher-refresh" type="button" title="刷新已启用且已授权的账号额度">全部刷新</button>
+            <button id="switcher-add" type="button" class="primary">＋ 添加账号</button>
+          </div>
+        </div>
+        <div id="switcher-login"></div>
+        <div class="switcher-summary">
+          <p>请在 Codex 桌面版内确认当前登录账号。</p>
+          <p id="switcher-reauthorize-hint">重新授权前，请在账号管理中停用账号并停止实例。</p>
+          <p id="switcher-sync" role="status"></p>
+        </div>
+        <div id="switcher-cards" class="switcher-grid"></div>
+        <p id="switcher-empty" class="switcher-empty" role="status" hidden></p>
+      </section>
+      <section id="group-page" hidden>
+        <div class="heading"><div><h2>自定义分组</h2><p class="muted">按用途或项目整理账号。分组不影响号池调度和密钥。</p></div><button id="create-group" class="primary">＋ 新建分组</button></div>
+        <div class="scroll"><table><thead><tr><th>分组名称</th><th>平台</th><th>账号数量</th><th>可用账号</th><th>操作</th></tr></thead><tbody id="groups"></tbody></table></div>
+      </section>
+      <section id="account-page"><dl class="metrics"><div><dt>全部账号</dt><dd id="total">0</dd></div><div><dt>正常账号</dt><dd id="ready">0</dd></div><div><dt>异常账号</dt><dd id="attention">0</dd></div><div><dt>已入池</dt><dd id="enabled">0</dd></div></dl>
+      <div class="heading"><h2>账号列表</h2><small id="sync" role="status"></small></div>
+      <div class="toolbar"><div id="tabs" class="actions" aria-label="账号状态"></div><div class="actions"><button id="refresh">刷新</button><button id="team-fast" type="button">启用 Team Fast</button><small id="team-fast-status" role="status"></small><label>登录浏览器 <select id="login-browser"><option value="default">系统默认浏览器（当前网络）</option><option value="chrome">Chrome（账号专属代理）</option><option value="incognito">隐私浏览器打开（默认浏览器无痕 · 当前网络）</option></select></label><button id="onboard" class="primary">＋ 接入账号</button></div></div>
+      <div id="accounts-login">
+      <section id="login-result" class="panel" aria-label="账号授权" hidden tabindex="-1">
+        <p id="login-status" role="status"></p>
+        <div id="login-reauthorize" hidden>
+          <small class="muted">请登录原账号并确认所选工作区。取消或失败时会保留原授权和账号记录。</small>
+          <button id="login-cancel" type="button">取消重新授权</button>
+        </div>
+        <div id="login-tools" hidden>
+          <div class="actions">
+            <button id="login-default">用默认浏览器打开</button><button id="login-private">用专属 Chrome 打开</button><button id="login-incognito">隐私浏览器打开</button>
+          </div>
+          <small class="muted">请在所选浏览器的官方页面完成登录。</small>
+          <details id="login-manual">
+            <summary>浏览器无法连接？手动提交回调</summary>
+            <p>从登录后的浏览器地址栏复制完整的 localhost 回调地址。仅限本次授权，请勿分享。</p>
+            <div class="login-line">
+              <input id="login-callback-url" aria-label="本次回调地址" placeholder="http://localhost:1455/auth/callback?…" autocomplete="off" autocapitalize="off" spellcheck="false">
+              <button id="login-callback">提交回调</button>
+            </div>
+          </details>
+        </div>
+        <p id="login-feedback" role="status"></p>
+      </section>
+      </div>
+      <div class="toolbar filters"><input aria-label="搜索账号" id="filter" type="search" placeholder="搜索邮箱或账号别名"><select id="platform" aria-label="平台"><option value="">全部平台</option><option>OpenAI</option></select><select id="tag-filter" aria-label="标签"></select><select id="group-filter" aria-label="分组"></select><div class="actions"><button id="tag-settings">标签设置</button><button id="batch-tag">批量打标签</button><button id="move">移动分组</button><button id="enable">批量启用</button><button id="disable">批量停用</button></div></div>
+      <div class="scroll" role="region" aria-label="账号列表" tabindex="0"><table><thead><tr><th scope="col"><input type="checkbox" id="select-all" aria-label="全选当前列表"></th><th scope="col" class="tag-column">标签</th><th scope="col">账号名称</th><th>分组</th><th scope="col">授权状态</th><th scope="col">入池</th><th scope="col">健康状态</th><th scope="col">剩余额度</th><th scope="col">本机请求</th><th scope="col">操作</th></tr></thead><tbody id="accounts"></tbody></table></div>
+      <p id="empty" class="empty" hidden></p>
+      </section>
+    </div>
+  </div>
+</main>
+<dialog id="tag-dialog" aria-labelledby="tag-title">
+  <header class="dialog-header"><h2 id="tag-title"></h2><button id="close-tags">关闭</button></header>
+  <div class="connection-body"><div id="tag-list"></div><p id="tag-error" role="alert"></p>
+    <div class="actions"><button id="clear-tag">移除标签</button><button class="primary" id="new-tag">新建标签</button></div>
+  </div>
+</dialog>
+<dialog id="tag-editor" aria-labelledby="tag-edit-title">
+  <form id="tag-form"><header class="dialog-header"><h2 id="tag-edit-title"></h2></header>
+  <div class="connection-body"><label>标签名称<input id="tag-name" maxlength="60" required autocomplete="off"></label>
+    <fieldset id="tag-rule">
+      <legend>号池规则</legend>
+      <label>标签颜色<select id="tag-color"><option value="blue">蓝色</option><option value="green">绿色</option><option value="amber">橙色</option><option value="purple">紫色</option><option value="gray">灰色</option></select></label>
+      <label>参与调度<select id="tag-enabled"><option value="yes">参与</option><option value="no">暂停，等待手动开启</option></select></label>
+      <label>分配策略<select id="tag-priority"><option value="high">高优先级</option><option value="normal" selected>普通</option><option value="low">低优先级（备用）</option><option value="trial">小量测试（分时段）</option></select></label>
+      <label>每个账号每日上限<input id="tag-limit" type="number" min="1" step="1" placeholder="留空不限，小量测试必填"></label>
+      <small>按本机自然日计算。设限期间，号池生成和后台探测每次尝试均计数。固定密钥不受限制。</small>
+      <small>小量测试按上限平分全天，每段优先接一次，错过不补发。只在有请求或已有探测时使用。绑定会话达到限制后可能暂时无法继续。</small>
+    </fieldset>
+<p id="tag-edit-error" role="alert"></p>
+    <div class="actions"><button type="button" id="delete-tag">删除标签</button><button type="button" id="cancel-tag">取消</button><button class="primary" id="save-tag">保存</button></div>
+  </div></form>
+</dialog>
+<dialog id="group-dialog" aria-labelledby="group-title">
+  <form id="group-form"><header class="dialog-header"><h2 id="group-title"></h2></header>
+  <div class="connection-body"><p id="group-detail"></p>
+    <label id="name-label">分组名称<input id="group-name" maxlength="60" autocomplete="off" placeholder="输入自定义名称"></label>
+    <label id="target-label">目标分组<select id="target"></select></label>
+    <fieldset id="member-list" hidden></fieldset><p id="group-error" role="alert"></p><div class="actions"><button type="button" id="cancel-group">取消</button><button class="primary" id="save-group">保存</button></div>
+  </div></form>
+</dialog>
+<dialog id="pool-dialog" aria-labelledby="pool-title">
+  <header class="dialog-header"><h2 id="pool-title">号池 API 密钥</h2><button id="pool-close" type="button">关闭</button></header>
+  <div class="connection-body"><p>同一密钥用于整个号池。轮换会立即使旧密钥失效。</p><label for="pool-key">号池密钥</label><input id="pool-key" type="password" readonly autocomplete="off" placeholder="签发后可复制"><div class="actions"><button id="pool-issue" class="primary" type="button">生成池 Key</button><button id="pool-copy" type="button" disabled>复制池 Key</button></div><p id="pool-status" role="status"></p></div>
+</dialog>
+<dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-detail">
+  <header class="dialog-header"><h2 id="remove-title">删除账号</h2></header>
+  <div class="connection-body"><div id="remove-detail"></div><div class="actions"><button id="remove-cancel" autofocus type="button">取消</button><button id="remove-confirm" type="button">确认删除账号</button></div></div>
+</dialog>
+<dialog id="quality-dialog" aria-labelledby="quality-title"><header class="dialog-header"><h2 id="quality-title">降智测试</h2><button id="quality-close" type="button">关闭</button></header><div id="quality-output" aria-live="polite"></div></dialog>
+<dialog id="connection" aria-labelledby="connection-title">
+  <header class="dialog-header"><h2 id="connection-title">接入配置</h2><button id="close-config" type="button">关闭</button></header>
+  <div class="connection-body">
+    <dl><dt>API 地址</dt><dd><code id="base-url"></code></dd><dt>请求端点</dt><dd><code id="endpoint"></code></dd><dt>协议</dt><dd>OpenAI Responses</dd></dl>
+    <section class="quota" aria-labelledby="workspace-title">
+      <div class="quota-head"><h3 id="workspace-title">工作区</h3><button id="workspace-list">查询工作区</button></div>
+      <div class="actions"><select id="workspace-select" aria-label="目标工作区" disabled></select><button id="workspace-save" disabled>切换工作区</button></div>
+      <p id="workspace-status" role="status"></p>
+    </section>
+    <section class="quota" aria-labelledby="quota-title">
+      <div class="quota-head"><h3 id="quota-title">官方额度</h3><button id="load-usage" type="button">读取额度</button></div>
+      <p id="quota-identity" class="muted">尚未读取。额度来自 OpenAI 账号接口，不是本机统计。</p>
+      <div id="quota-body" hidden>
+        <div class="window"><div class="window-head"><span>5 小时窗口</span><output id="fiveHour-percent">—</output></div><progress id="fiveHour-bar" aria-label="5 小时已用额度" max="100" hidden></progress><p id="fiveHour-reset" class="muted"></p></div>
+        <div class="window"><div class="window-head"><span>每周窗口</span><output id="week-percent">—</output></div><progress id="week-bar" aria-label="每周已用额度" max="100" hidden></progress><p id="week-reset" class="muted"></p></div>
+        <p id="quota-subscription"></p>
+      </div>
+      <details id="quota-history">
+        <summary>查看额度计算历史</summary>
+        <p class="muted">本机 token/百分点是已记录的 token 数除以同期已用额度增加的百分点。模型、缓存命中和网关外用量都会影响估算；比值下降不能证明官方降额。</p>
+        <p id="quota-history-status" role="status"></p>
+        <button id="quota-history-retry" type="button" hidden>重试读取历史</button>
+        <div id="quota-history-list"></div>
+      </details>
+    </section>
+    <label for="model">模型名称</label><select id="model" disabled><option value="">尚未读取模型目录</option></select>
+    <button id="load-models" type="button">获取可用模型</button>
+    <label for="key">API 密钥</label><input id="key" type="password" readonly placeholder="签发后仅显示一次" autocomplete="off">
+    <p id="key-state" class="muted"></p>
+    <div class="actions"><button id="issue" class="primary" type="button">生成 API 密钥</button><button id="copy" type="button" disabled>复制 API 密钥</button><button id="revoke" type="button">撤销密钥</button></div>
+    <label for="config">Codex TOML</label><textarea id="config" readonly rows="9" spellcheck="false" placeholder="读取并选择模型后生成"></textarea>
+    <button id="copy-config" type="button" disabled>复制 TOML</button>
+    <p id="connection-status" role="status"></p>
+  </div>
+</dialog>
+</body></html>
