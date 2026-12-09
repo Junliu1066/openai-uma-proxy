@@ -251,6 +251,73 @@ function complete(res) {
   res.writeHead(200, { 'content-type': 'text/event-stream' }).end(sse);
 }
 
+function isolatedRoutes(t) {
+  const root = mkdtempSync(join(tmpdir(),'gateway-routes-'));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const identity = id => (id === 'alpha' ? 'a' : 'b').repeat(64);
+  return { root, identity, health:createHealth({identity}), qualityConfig:null, recoveryConfig:{enabled:false} };
+}
+
+const handshakeError = { error: {
+  type:'server_error', code:'internal_server_error',
+  message:'Post "https://example.invalid/responses": utls: TLS handshake: EOF',
+} };
+function rejectHandshake(res, payload = handshakeError) {
+  res.writeHead(500, {'content-type':'application/json'}).end(JSON.stringify(payload));
+}
+
+test('TLS EOF preserves the failed response and skips the route on the next independent dispatch', async t => {
+  const f = await fixture(t, {...automatic, ...isolatedRoutes(t), reply(res,id) {
+    if (id === 'alpha') return rejectHandshake(res);
+    complete(res);
+  }});
+  const first = await f.send({key:'pool'});
+  assert.equal(first.status,500);
+  assert.deepEqual(await first.json(),handshakeError);
+  assert.deepEqual(f.calls.map(c=>c.id),['alpha']);
+  const next = await f.send({key:'pool',body:responseBody.replace('fixture','another-model')});
+  assert.equal(next.status,200);
+  await next.text();
+  assert.deepEqual(f.calls.map(c=>c.id),['alpha',betaId]);
+});
+
+test('TLS EOF does not move pinned state and the route becomes eligible after the pause', async t => {
+  let clock = 1000, first = true;
+  const f = await fixture(t, {...automatic, ...isolatedRoutes(t), now:()=>clock, reply(res) {
+    if (first) { first=false; return rejectHandshake(res); }
+    complete(res);
+  }});
+  await (await f.send({key:'pool'})).text();
+  const pinned = {key:'pool',headers:{'x-codex-turn-state':'opaque'}};
+  clock += 59000;
+  const paused = await f.send(pinned);
+  assert.equal(paused.status,503);
+  assert.equal(paused.headers.get('retry-after'),'1');
+  await paused.text();
+  assert.equal(f.calls.length,1);
+  clock += 1000;
+  const recovered = await f.send(pinned);
+  assert.equal(recovered.status,200);
+  await recovered.text();
+  assert.deepEqual(f.calls.map(c=>c.id),['alpha','alpha']);
+});
+
+test('TLS pause ignores generic EOF, certificate errors and disabled failover', async t => {
+  for (const [suffix,enabled] of [['read: EOF',true],['utls: TLS handshake: certificate expired',true],['utls: TLS handshake: EOF',false]]) {
+    await t.test(suffix,async t=>{
+      let first = true;
+      const f = await fixture(t, {...pooled,...isolatedRoutes(t),allowFailover:()=>enabled,reply(res) {
+        if (!first) return complete(res);
+        first=false;
+        rejectHandshake(res,{error:{...handshakeError.error,message:'Post "https://example.invalid/responses": '+suffix}});
+      }});
+      await (await f.send({key:'pool'})).text();
+      await (await f.send({key:'pool'})).text();
+      assert.deepEqual(f.calls.map(c=>c.id),['alpha','alpha']);
+    });
+  }
+});
+
 test('overload switches once, skips only the failed model and allows recovery after 368 seconds', async t => {
   let clock = 1000, rejected = false;
   const now = () => clock;
@@ -593,18 +660,18 @@ for (const stream of [true,false]) test('previous response follows original owne
   assert.ok(!readFileSync(join(root,'task-bindings.sqlite')).includes('private-response'));
 });
 
-test('bound task at concurrency limit retries locally without spilling to a second account',async t=>{
+test('bound task at concurrency limit selects an available second account',async t=>{
   let release;
   const gate=new Promise(resolve=>{release=resolve;});
-  const f=await fixture(t,{...pooled,reply:async res=>{await gate;complete(res);}});
+  const f=await fixture(t,{...pooled,...isolatedRoutes(t),reply:async (res,id)=>{if(id==="alpha") await gate;complete(res);}});
   try {
     const calls=Array.from({length:Number(process.env.UMA_ACCOUNT_MAX_CONCURRENT ?? 2)},()=>f.send({key:'pool'}));
     for(let i=0;i<100 && f.calls.length<calls.length;i++) await new Promise(r=>setTimeout(r,5));
     assert.equal(f.calls.length,calls.length);
-    const denied=await f.send({key:'pool'});
-    assert.equal(denied.status,503);
-    assert.equal((await denied.json()).error.code,'task_busy');
-    assert.ok(f.calls.every(c=>c.id==='alpha'));
+    const moved=await f.send({key:'pool'});
+    assert.equal(moved.status,200);
+    await moved.text();
+    assert.equal(f.calls.at(-1).id,betaId);
     release();
     for(const res of await Promise.all(calls)) await res.text();
   } finally {release();}

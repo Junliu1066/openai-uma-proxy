@@ -23,6 +23,15 @@ const keyPattern = /^[a-f0-9]{64}$/;
 const requestLimit = 16 * 1024 * 1024;
 const errorBodyLimit = 64 * 1024;
 const failureLimit = 3;
+// A short transport outage can affect all models on the same route.
+// Let ordinary traffic try again after one minute, without a background request.
+const handshakePauseMs = 60_000;
+function handshakeClosed(status, payload) {
+  const error = payload?.error;
+  return status === 500 && error?.type === 'server_error' && error.code === 'internal_server_error' &&
+    typeof error.message === 'string' &&
+    /^Post "https:\/\/[^"\s]+": utls: TLS handshake: (?:unexpected )?EOF$/.test(error.message);
+}
 
 // Read only a bounded prefix before deciding whether a rejected request can be retried.
 // For longer errors the caller forwards the prefix followed by the unread stream.
@@ -244,12 +253,17 @@ export function gateway({
   // keep their own count. Include the owner so replacing an account starts fresh.
   const streaks = new Map();
   const retryWindows = new Map();
-  function waiting(id, model) {
-    const key = JSON.stringify([id, model]);
+  function waiting(...parts) {
+    const key = JSON.stringify(parts);
     const until = retryWindows.get(key);
-    if (until > now()) return Math.ceil((until - now()) / 1000);
+    const remaining = until - now();
+    if (remaining > 0) return Math.ceil(remaining / 1000);
     retryWindows.delete(key);
     return 0;
+  }
+  function handshakeWait(id, owner) {
+    const seconds = waiting(id, owner, 'tls');
+    return seconds && allowFailover(500, 'connection') ? seconds : 0;
   }
   function nextPoolAccount(excluded, preferred, model, generate, pinned = false, hasTask = false, trial = null) {
     const rules = tags.snapshot();
@@ -262,12 +276,12 @@ export function gateway({
     const urgent = id => forecasts.get(id)?.urgent === true;
     const risk = id => urgent(id) || forecasts.get(id)?.risk === true;
     const newTask = hasTask && !preferred;
-    const move = !preferred && (newTask ? risk(current) : urgent(current));
+    const move = !pinned && risk(current);
     const safer = id => hints.get(id) > 0 && !risk(id);
     // Existing chats outrank soft tag preferences. New chats avoid a window
     // predicted to run out before reset. Unknown readings never force a move.
     const tier = id => {
-      if (id === preferred) return 4;
+      if (id === preferred && !move) return 4;
       if ((move || (newTask && !current)) && safer(id)) return 3;
       if (move && id === current) return 2;
       return 1;
@@ -292,6 +306,7 @@ export function gateway({
       try { key = backendKey(row.id, row.port); }
       catch { continue; }
       const owner = identity(row.id);
+      if (generate && handshakeWait(row.id, owner)) continue;
       const settle = reserve(row.id, model, generate, trial);
       if (settle) return { row, key, settle, owner, reason: reason(row.id) };
     }
@@ -382,7 +397,6 @@ export function gateway({
     const exhausted = new Set();
     const anonymous = new Map();
     const outcomes = [];
-    let waitForSlot = false, slotChecks = 0;
     function streakKey(account, owner) {
       return JSON.stringify([task, account, owner]);
     }
@@ -533,11 +547,7 @@ export function gateway({
           return respond(res,503,'pool_unavailable','原账号暂时繁忙，请在等待期结束后重试。');
         }
         if (generate && usable && !exhausted.has(preferred) && full(preferred)) {
-          if (canMove && allowFailover(503, 'busy') && ++slotChecks <= failureLimit) {
-            if (failed(preferred, requiredOwner) < failureLimit) {
-              waitForSlot = true;
-              return false;
-            }
+          if (canMove) {
             exhausted.add(preferred);
           } else {
             routeReason = 'busy';
@@ -567,6 +577,12 @@ export function gateway({
             routeReason = 'empty';
             emitRequest('quota_exhausted');
             return respond(res,429,'quota_exhausted','候选账号额度已耗尽，等待官方刷新确认恢复。');
+          }
+          const pauses = generate ? eligible.map(row => handshakeWait(row.id, identity(row.id))) : [];
+          if (pauses.length && pauses.every(seconds => seconds > 0)) {
+            res.setHeader('retry-after', String(Math.min(...pauses)));
+            emitRequest('pool_unavailable');
+            return respond(res,503,'pool_unavailable','可选线路的 TLS 握手中断，请稍后重试。');
           }
           const detail = health.unavailable(eligible.map(row => row.id), model);
           if (detail.wait !== null) res.setHeader('retry-after', detail.wait);
@@ -645,19 +661,9 @@ export function gateway({
       return true;
     }
     try {
-      for (;;) {
-        waitForSlot = false;
-        const selected = (task || route.parent || route.links)
-          ? bindings.atomic(selectDestination) : selectDestination();
-        if (selected) break;
-        if (!waitForSlot) return;
-        // Release the binding transaction while waiting. Recheck permissions,
-        // ownership and capacity because another request may have finished.
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        if (res.destroyed) return;
-        task = route.session;
-        preferred = requiredOwner = trial = undefined;
-      }
+      const selected = (task || route.parent || route.links)
+        ? bindings.atomic(selectDestination) : selectDestination();
+      if (!selected) return;
     } catch (error) {
       destination?.settle?.(null,false);
       if (error.code === 'quota_state_unavailable') return quotaStorageError();
@@ -884,6 +890,14 @@ export function gateway({
             if (incoming.readableEnded && errorBody.length <= errorBodyLimit) {
               let payload;
               try { payload = JSON.parse(errorBody); } catch { /* A plain 429 still signals rejection. */ }
+              if (pooled && generate && !trial && retryAfter === undefined && handshakeClosed(upstreamStatus, payload) &&
+                  allowFailover(upstreamStatus, 'connection')) {
+                // The final error cannot rule out earlier work by the executor.
+                // Preserve this response. Only later dispatches avoid the affected route.
+                const key = JSON.stringify([currentId, currentOwner, 'tls']);
+                retryWindows.set(key, Math.max(retryWindows.get(key) ?? 0, now() + handshakePauseMs));
+                counted = true;
+              }
               failure = failureOf(upstreamStatus, payload, incoming.headers, receivedAt);
               if (refineLimit) {
                 refineLimit(failure);
