@@ -33,9 +33,55 @@ export function qualityFile(root,id,kind,value) {
   writeFileSync(tmp, JSON.stringify(value), {flag:'wx',mode:0o600});
   try { renameSync(tmp,file); } catch(e) { unlinkSync(tmp); throw e; }
 }
+const limitReasons = new Map(Object.entries({
+  upstream_domain_limit: '网关暂缓请求，尚未确认上游限流或额度已恢复',
+  quota_exhausted: '该账号的额度尚未恢复',
+  usage_limit_reached: '上游报告额度已用完', insufficient_quota: '上游报告可用额度不足',
+  local_rpm_limit: '已达到本地每分钟请求数上限', local_tpm_limit: '已达到本地 Token 预算，请检查输出上限',
+  account_concurrency_limit: '该账号的并发请求已满',
+  rate_limit_exceeded: '上游请求限流', rate_limited: '上游请求限流',
+}));
+
+export async function qualityRateLimit(res) {
+  const receivedAt = Date.now();
+  const header = res.headers['retry-after'];
+  const date = typeof header === 'string' ? Date.parse(header) : NaN;
+  const seconds = typeof header === 'string' && /^\d+$/.test(header) ? Number(header)
+    : date > receivedAt && new Date(date).toUTCString() === header ? Math.ceil((date - receivedAt) / 1000) : undefined;
+  let retryAfter = Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : undefined;
+  let reason;
+  const maxBytes = 16 * 1024;
+  // Never forward raw error messages. Keep the 429 and any valid header even on a stalled or malformed body.
+  const timer = setTimeout(() => res.destroy(), 1000).unref();
+  try {
+    if ((!res.headers['content-encoding'] || res.headers['content-encoding'] === 'identity') &&
+        !(Number(res.headers['content-length']) > maxBytes)) {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of res) {
+        size += Buffer.byteLength(chunk);
+        if (size > maxBytes) break;
+        chunks.push(Buffer.from(chunk));
+      }
+      if (size && size <= maxBytes) {
+        const error = JSON.parse(Buffer.concat(chunks, size).toString('utf8'))?.error;
+        reason = limitReasons.get(error?.code) ?? limitReasons.get(error?.type);
+        // Some quota responses provide a reset in the JSON body but no Retry-After header.
+        for (const wait of [error?.resets_in_seconds, Number.isSafeInteger(error?.resets_at) ? error.resets_at - Math.floor(receivedAt / 1000) : null]) {
+          if (Number.isSafeInteger(wait) && wait > 0 && wait <= 8.64e12) retryAfter = Math.max(retryAfter ?? 0, wait);
+        }
+      }
+    }
+  } catch { /* Only the structured, bounded diagnostic is optional. */ }
+  finally { clearTimeout(timer); res.destroy(); }
+  return {status:429, ...(retryAfter !== undefined && {retryAfter}),
+    error: (reason ?? '测试请求受限') + '（HTTP 429）。' + (retryAfter ? `请至少等待 ${retryAfter} 秒后再试。` : '请稍后再试。')};
+}
+
 export async function answer(send, model, input, timeout, maxOutputTokens) {
   try {
     const res = await send(JSON.stringify({ model, input, stream: true, store: false, tools: [], max_output_tokens: maxOutputTokens }), timeout);
+    if (res.statusCode === 429) return await qualityRateLimit(res);
     if(res.statusCode!==200 || !/^text\/event-stream\b/i.test(res.headers['content-type']||'')) {
       res.destroy(); throw new Error('响应状态 '+res.statusCode);
     }

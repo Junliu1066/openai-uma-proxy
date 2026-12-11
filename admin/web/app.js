@@ -518,7 +518,6 @@ function accountRow(row) {
     warning.className = 'workspace-warning';
     health.append(warning);
     if (row.enabled || row.instance !== 'stopped') health.append(node('small', '请先停用账号并等待实例停止。'));
-    else if (!authorizing(row)) health.append(button('重新授权', () => run('reauthorize', [row.id]), false, '重新授权：' + row.id));
   }
   const shownModels = new Set();
   for (const fault of row.faults ?? []) {
@@ -533,9 +532,10 @@ function accountRow(row) {
     details.append(node('small', fault.alternate ? '换至 ' + fault.alternate + '，' + outcome[fault.outcome] : '本次未换号'));
     details.dataset.fault = JSON.stringify([row.id, fault.model]);
     health.append(details);
-    if (fault.model && !shownModels.has(fault.model)) {
-      shownModels.add(fault.model);
-      appendRecovery(health, row, fault.model);
+    const probeModel = fault.model ?? (fault.reason === 'connection' ? (row.quality?.model || 'gpt-6.2-sol') : null);
+    if (probeModel && !shownModels.has(probeModel)) {
+      shownModels.add(probeModel);
+      appendRecovery(health, row, probeModel);
     }
   }
   const operations = node('td');
@@ -544,13 +544,19 @@ function accountRow(row) {
   if (!row.authorized && login?.phase === 'failed' && login.message) health.append(node('small', login.message));
   if (authorizing(row)) group.append(node('span', login?.message || '等待授权完成'));
   else if (!row.authorized && !row.workspaceError) group.append(button('授权账号', () => run('authorize', [row.id]), false, `授权账号：${row.id}`));
-  else if (stateOf(row) === 'expired') group.append(button('授权命令', () => run('login', [row.id]), false, `授权命令：${row.id}`));
   const running = row.instance === 'running';
   group.append(button(running ? (row.external ? '常驻中' : '停止') : '启动',
     () => run(running ? 'stop' : 'start', [row.id]),
     row.external || ['starting','stopping'].includes(row.instance) || (!running && (!row.enabled || !row.authorized)),
     row.external ? `常驻托管：${row.id}` : `${running ? '停止' : '启动'}实例：${row.id}`));
   group.append(button('接入配置', () => openConfig(row.id), false, `接入配置：${row.id}`));
+  if (row.authorized || row.workspaceError) {
+    const renew = button('重新授权', () => run('reauthorize', [row.id]), authorizing(row), `重新授权：${row.id}`);
+    if (row.state === 'expired' || errors.get(row.id)?.issue === 'expired' ||
+        row.faults?.some(fault => fault.reason === 'auth')) renew.classList.add('reauth-required');
+    if (row.enabled || row.instance !== 'stopped') renew.title = '请先停用此账号并停止其实例，再重新授权。';
+    group.append(renew);
+  }
   operations.append(group);
   group.append(button(qualityTesting===row.id?'测试中…':'降智测试 · 6.2 Sol', () => showQuality(row), !!qualityTesting || !row.authorized || (row.enabled && !running) || authorizing(row), '降智测试：'+row.id));
   if (qualityErrors.has(row.id)) {

@@ -133,3 +133,5 @@ body.locked>.rail,body.locked>main,body:not(.locked)>#signin{display:none}
 #vault-rows td { overflow-wrap:anywhere; max-width:24rem; }
 #vault-rows code { white-space:pre-wrap; }
 #vault-rows .otp { color:var(--accent); font:600 20px monospace; letter-spacing:.08em; }
+
+.actions button.reauth-required{color:var(--warn);border-color:currentColor}

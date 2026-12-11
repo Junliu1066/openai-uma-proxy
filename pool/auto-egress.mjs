@@ -35,7 +35,12 @@ export async function reserveExits(root, rows, ids, publish, { existingOnly = fa
     if (!line) throw new ExitError(child.pid
       ? '出口程序提前退出，无法确认临时出口已撤销，请人工核对出口配置和代理服务。'
       : '出口程序未启动，请检查 Python 和 YAML 依赖');
-    const result = JSON.parse(line);
+    let result;
+  try {
+    result = JSON.parse(line);
+  } catch {
+    throw new ExitError('出口程序返回了无法识别的结果，请人工核对出口配置和代理服务');
+  }
     if (result.error) throw Object.assign(new ExitError(result.error), { code: result.code });
     reserved = true;
     if (!Array.isArray(result.ports) || new Set(result.ports).size !== ids.length ||
@@ -55,4 +60,38 @@ export async function reserveExits(root, rows, ids, publish, { existingOnly = fa
       throw new ExitError('无法确认临时出口已撤销，请人工核对出口配置和代理服务。');
     }
   }
+}
+
+export function settings(root) {
+  return JSON.parse(readFileSync(join(root, 'auto-egress.json'), 'utf8'));
+}
+
+// 把一个已有端口的出口换到另一个节点。临时探针监听由出口程序自行撤销。
+export async function repointExit(root, request) {
+  const { python } = settings(root);
+  const child = spawn(python, [helper, root], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const closed = new Promise(resolve => {
+    child.on('error', () => resolve(-1));
+    child.on('close', resolve);
+  });
+  let pipeError;
+  child.stdin.on('error', error => { pipeError = error; });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  child.stdin.end(JSON.stringify({ op: 'repoint', ...request }) + '\n');
+  const line = (await lines.next()).value;
+  const status = await closed;
+  if (!line) {
+    throw new ExitError(child.pid
+      ? '出口程序提前退出，未能确认改挂结果，请人工核对出口配置和代理服务。'
+      : '出口程序未启动，请检查 Python 和 YAML 依赖');
+  }
+  let result;
+  try {
+    result = JSON.parse(line);
+  } catch {
+    throw new ExitError('出口程序返回了无法识别的结果，请人工核对出口配置和代理服务');
+  }
+  if (result.error) throw Object.assign(new ExitError(result.error), { code: result.code });
+  if (status !== 0 || pipeError) throw new ExitError('改挂后出口程序异常退出，请核对代理服务状态');
+  return result;
 }

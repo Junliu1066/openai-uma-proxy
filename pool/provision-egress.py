@@ -186,11 +186,137 @@ def reserve(root, request, undo):
     return [s['proxyPort'] for s in selected]
 
 
+
+def config_for(root, port):
+    """定位端口所在的监听配置：优先端口独立代理，其次多条监听共用的配置。"""
+    own = root / f'com.uma.codex-account-egress.{port}' / 'config.yaml'
+    if own.exists():
+        return own, f'com.uma.codex-account-egress.{port}'
+    shared = Path.home() / 'Library/Application Support/UMA-Codex-Account-Egress/config.yaml'
+    if shared.exists():
+        data = yaml.safe_load(shared.read_text())
+        if any(listener.get('port') == port for listener in data.get('listeners') or []):
+            return shared, 'com.uma.codex-account-egress'
+    raise Problem(f'找不到端口 {port} 的出口监听配置')
+
+
+def stable(port, samples):
+    """临时监听上连测几次：只允许极少的手握失败，才认为这个节点可用。"""
+    ok = sum(1 for _ in range(samples) if observe(port))
+    return ok >= max(1, samples - 1)
+
+
+def build(data, port, proxy):
+    """在内存里生成改挂后的配置；端口监听必须恰好一条。"""
+    proxies = [p for p in data.get('proxies') or [] if p.get('name') != proxy['name']]
+    proxies.append(proxy)
+    data['proxies'] = proxies
+    hit = 0
+    for listener in data.get('listeners') or []:
+        if listener.get('port') == port:
+            listener['proxy'] = proxy['name']
+            hit += 1
+    if hit != 1:
+        raise Problem(f'端口 {port} 的监听条目不唯一，未修改出口配置')
+    return data
+
+
+def swap(binary, path, port, proxy):
+    """先校验新配置，再原子替换；校验不过就什么都不动。"""
+    original = path.read_bytes()
+    data = build(yaml.safe_load(original), port, proxy)
+    pending = path.parent / f'.{path.name}.pending'
+    replace(pending, yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode())
+    try:
+        command(binary, '-d', str(path.parent), '-f', str(pending), '-t')
+    finally:
+        pending.unlink(missing_ok=True)
+    replace(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode())
+    return original
+
+
+def restart(binary, path, label, port, original):
+    """重启对应出口服务；起不来就把配置回滚，不留半改状态。"""
+    try:
+        command('/bin/launchctl', 'print', domain + '/' + label)
+    except subprocess.SubprocessError:
+        replace(path, original)
+        raise Problem(f'出口服务 {label} 未在运行，已恢复原配置') from None
+    try:
+        command('/bin/launchctl', 'kickstart', '-k', domain + '/' + label)
+    except subprocess.SubprocessError:
+        replace(path, original)
+        raise Problem('出口服务未能重启，已恢复原配置') from None
+    for _ in range(80):
+        try:
+            pid = command('/usr/sbin/lsof', '-nP', '-t', '-iTCP:' + str(port), '-sTCP:LISTEN').strip()
+            if pid.isdigit():
+                return
+        except subprocess.SubprocessError:
+            pass
+        time.sleep(.1)
+    replace(path, original)
+    try:
+        command('/bin/launchctl', 'kickstart', '-k', domain + '/' + label)
+    except subprocess.SubprocessError:
+        raise Problem('改挂失败已恢复原配置，但出口服务未能重新启动，请人工核对') from None
+    raise Problem('改挂后出口没有重新监听，已恢复原配置')
+
+
+def repoint(root, request):
+    """把一个已有端口的出口换到公网 IP 未被占用、且实测可用的节点。"""
+    settings = json.loads((root / 'auto-egress.json').read_text())
+    port = int(request['port'])
+    used_ips = {str(row) for row in request.get('usedIps') or ()}
+    used_nodes = set(request.get('usedNodes') or ())
+    prefixes = tuple(request.get('prefixes') or ())
+    samples = int(request.get('samples') or 4)
+    most = int(request.get('maxCandidates') or 8)
+    proxies = yaml.safe_load(Path(settings['source']).read_text())['proxies']
+    path, label = config_for(root, port)
+    candidates = [p for p in proxies if p['name'] not in used_nodes
+                  and not p.get('dialer-proxy') and not p.get('interface-name')]
+    primary = [p for p in candidates if prefixes and str(p['name']).startswith(prefixes)]
+    fallback = [p for p in candidates if p not in primary]
+    # 同地区候选优先，但必须留尾部名额：某地区全军覆没时还能试别的地区。
+    ordered = primary[:most] + fallback[:2]
+    # 观测结果统一成文本：JSON 边界上另一侧比对的是字符串，伪装成集合的元素永远对不上。
+    # 逐个候选记下失败原因，否则"没有可用节点"这种笼统结论没法排障。
+    why = []
+    for proxy in ordered[:most]:
+        probe_port = free_port({port})
+        ip = ''
+        with ExitStack() as attempt:
+            try:
+                launch(settings['binary'], root, proxy, probe_port, attempt)
+            except (subprocess.SubprocessError, OSError, Problem) as error:
+                why.append(f'{proxy["name"]} 探针起不来（{type(error).__name__}）')
+                continue
+            observed = observe(probe_port)
+            ip = str(observed) if observed else ''
+            usable = bool(ip) and ip not in used_ips and stable(probe_port, samples)
+        if not usable:
+            if not ip:
+                why.append(f'{proxy["name"]} 出口不可达')
+            elif ip in used_ips:
+                why.append(f'{proxy["name"]} 出口 {ip} 已被其它账号占用')
+            else:
+                why.append(f'{proxy["name"]} 出口 {ip} 连续探测不稳定')
+            continue
+        original = swap(settings['binary'], path, port, proxy)
+        restart(settings['binary'], path, label, port, original)
+        return dict(node=proxy['name'], ip=ip)
+    raise Problem('没有找到公网 IP 未被占用且实测可用的节点：' + '；'.join(why[:3]))
+
+
 def main():
     os.umask(0o077)
+    root = Path(sys.argv[1])
+    request = json.loads(sys.stdin.readline())
+    if request.get('op') == 'repoint':
+        print(json.dumps(repoint(root, request)), flush=True)
+        return
     with ExitStack() as undo:
-        root = Path(sys.argv[1])
-        request = json.loads(sys.stdin.readline())
         ports = reserve(root, request, undo)
         print(json.dumps(dict(ports=ports)), flush=True)
         if sys.stdin.readline() == 'commit\n':

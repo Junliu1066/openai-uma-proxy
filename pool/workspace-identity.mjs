@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +58,32 @@ export function workspaceIssue(directory) {
   return null;
 }
 
+// Both login paths hold the account lock. Keep the marker in place until the
+// verified credentials are published, and retain the old inode for rollback.
+export function publishVerifiedLogin(directory, staged, destination, hasOriginal) {
+  const marker = join(directory, 'workspace-blocked');
+  const block = lstatSync(marker, { throwIfNoEntry: false });
+  if (block && !block.isFile()) throw Error('工作区阻断标记异常，请检查本机授权目录。');
+  const backup = block && hasOriginal ? join(directory, '.login-rollback-' + randomUUID()) : null;
+  if (backup) linkSync(destination, backup);
+  let preserveBackup = false;
+  try {
+    renameSync(staged, destination);
+    if (block) {
+      try { rmSync(marker); }
+      catch (error) {
+        if (backup) {
+          preserveBackup = true;
+          renameSync(backup, destination);
+        } else rmSync(destination);
+        throw error;
+      }
+    }
+  } finally {
+    if (backup && !preserveBackup) rmSync(backup, { force: true });
+  }
+}
+
 // Called with the account lock held. Only publish the staged OAuth result after
 // checking both the original owner and the exact selected workspace.
 export async function commitLogin(directory, stage, target, plan, verify) {
@@ -84,8 +110,7 @@ export async function commitLogin(directory, stage, target, plan, verify) {
   const tmp = join(auth, '.login-' + randomUUID());
   try {
     writeFileSync(tmp, JSON.stringify(data) + '\n', { flag: 'wx', mode: 0o600 });
-    renameSync(tmp, old?.path ?? join(auth, 'codex.json'));
-    rmSync(join(directory, 'workspace-blocked'), { force: true });
+    publishVerifiedLogin(directory, tmp, old?.path ?? join(auth, 'codex.json'), Boolean(old));
   } finally { rmSync(tmp, { force: true }); }
 }
 

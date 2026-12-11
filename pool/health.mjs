@@ -13,11 +13,15 @@ const labels = {
 const minute = 60_000;
 const validTime = value => Number.isFinite(value) && value >= 0 && value <= 8.64e15;
 
+function httpDate(value) {
+  const time = Date.parse(value);
+  return new Date(time).toUTCString() === value ? time : NaN;
+}
+
 function retryTime(value, now) {
-  if (value == null) return null;
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
   const seconds = /^\d+(\.\d+)?$/.test(String(value));
-  const time = seconds ? now + Math.ceil(Number(value) * 1000) : Date.parse(value);
-  if (!seconds && new Date(time).toUTCString() !== value) return null;
+  const time = seconds ? now + Math.ceil(Number(value) * 1000) : httpDate(value);
   return validTime(time) ? Math.max(now, time) : null;
 }
 
@@ -27,6 +31,7 @@ export function failureOf(status, payload, headers = {}, now = Date.now()) {
   const type = error?.type;
   const message = typeof error?.message === 'string' ? error.message : '';
   const unavailable = /^(auth_unavailable: )?no auth available\b/i.test(message);
+  const transportFault = text => /tls handshake|handshake failure|unexpected (?:eof|end of file)|\beof\b|connection reset|broken pipe|dial tcp|i\/o timeout|proxyconnect|no such host|connection refused|network is unreachable|server sent goaway/i.test(text);
   const matches = (...codes) => codes.includes(code) || codes.includes(type);
   let reason;
   if (matches('usage_limit_reached', 'insufficient_quota') || unavailable && /last upstream error: usage_limit_reached\b/.test(message)) reason = 'quota';
@@ -38,20 +43,26 @@ export function failureOf(status, payload, headers = {}, now = Date.now()) {
   else if (matches('model_not_found', 'model_not_supported', 'unsupported_model', 'model_access_denied')) reason = 'model';
   else if (matches('model_cooldown')) reason = 'temporary';
   else if (unavailable || matches('service_unavailable_error')) reason = 'temporary';
+  // The account's own exit or relay never reached the model: nothing was
+  // generated upstream, so only this account is paused and the request may move.
+  else if (status >= 500 && transportFault(message)) reason = 'connection';
   else return null;
 
   const hints = [headers['retry-after'], error?.headers?.['retry-after'], error?.retry_after,
     error?.retry_after_seconds, error?.resets_in_seconds, error?.reset_in_seconds];
   const times = hints.map(value => retryTime(value, now)).filter(value => value !== null);
-  for (const ms of [headers['retry-after-ms'], error?.headers?.['retry-after-ms']]) {
-    if (/^\d+$/.test(ms) && validTime(now + Number(ms))) times.push(now + Number(ms));
+  for (const ms of [headers['retry-after-ms'], error?.headers?.['retry-after-ms'], error?.retry_after_ms]) {
+    if ((typeof ms === 'number' || typeof ms === 'string') && /^\d+$/.test(ms) && validTime(now + Number(ms))) times.push(now + Number(ms));
   }
   for (const reset of [error?.resets_at, error?.reset_at]) {
-    const time = /^\d+$/.test(reset) ? Number(reset) * 1000 : Date.parse(reset);
+    if (typeof reset !== 'number' && typeof reset !== 'string') continue;
+    const zoned = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/i;
+    const time = /^\d+$/.test(reset) ? Number(reset) * 1000 : zoned.test(reset) ? Date.parse(reset) : httpDate(reset);
     if (validTime(time) && time > now) times.push(time);
   }
   // A generic service failure may have occurred after work began.
-  const replay = ![401, 403, 429].includes(status) && (reason === 'overload' || reason === 'temporary' && (unavailable || matches('model_cooldown')));
+  const replay = ![401, 403, 429].includes(status) &&
+    (reason === 'overload' || reason === 'connection' || reason === 'temporary' && (unavailable || matches('model_cooldown')));
   const scope = error?.scope ?? error?.limit_scope ?? payload?.scope ?? headers['x-ratelimit-scope'];
   const shared = reason === 'quota' && (matches('insufficient_quota') ||
     (scope != null && !['user','account'].includes(scope)) ||
@@ -98,12 +109,17 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
   // enforced at dispatch until a later official reading confirms recovery.
   function activeFaults(rows) {
     if (!availability || !rows.some(f => f.reason === 'quota')) return rows;
-    let confirmed;
-    try { confirmed = availability.confirmedFaults(identity); }
-    catch { return rows; }
+    let confirmed, replaced;
+    try {
+      confirmed = availability.confirmedFaults(identity);
+      // A fault recorded under a previous identity can never be confirmed, so a
+      // newer official reading for the account's current identity replaces it.
+      replaced = availability.replacedFaults(identity);
+    } catch { return rows; }
     return rows.filter(f => f.reason !== 'quota' || f.shared || f.pendingPid || f.trial ||
-      !f.owner || !confirmed(f));
+      !f.owner || !(confirmed(f) || replaced(f)));
   }
+
   function read() {
     if (!broken) try {
       const rows = validate(store ? store.read() : memory);
@@ -243,7 +259,8 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
       const list = relevant(rows, id, model);
       if (!same(id, attempt) || list.some(f => domainLimit(f) ? !provenLimit(f, attempt.owner) : !matches(f, attempt.owner)) ||
           (list.some(domainLimit) && (!sharedProven(rows) || rows.some(trialActive)))) return null;
-      if (requireModelFault && !list.some(f => f.model === model)) return null;
+      if (requireModelFault && !list.some(f => f.model === model) &&
+          !list.every(f => f.model === null && f.reason === 'connection')) return null;
       return list.length && list.every(f => due(f, now())) && list;
     };
     if (!ready(read())) return null;
@@ -278,6 +295,9 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
       return domainLimit(f) || !owner || matches(f, owner);
     }).map(f => ({ id: f.id, model: f.model, reason: f.reason, message: labels[f.reason], since: f.since,
       until: f.until, probing: f.leaseUntil > now() || trialActive(f), alternate: f.alternate, outcome: f.outcome,
+      // Callers decide whether a pause belongs to one account or the whole
+      // domain, so ownership and shared scope stay visible here.
+      ...(f.owner && { owner: f.owner }), ...(f.shared && { shared: true }),
       ...(processActive(f.pendingPid) && { pending: true }),
       ...(f.reason === 'quality' && { version: f.version }) }));
     return { faults, storageOK: !broken && !busy };

@@ -3,7 +3,7 @@ import { chatLinks } from './chat-links.mjs';
 import { taskBindings } from './task-bindings.mjs';
 import { quotaAvailability } from './quota-availability.mjs';
 import { tagPolicy } from './tags.mjs';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants, openSync, closeSync, fstatSync, lstatSync, readFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { join } from 'node:path';
@@ -23,15 +23,6 @@ const keyPattern = /^[a-f0-9]{64}$/;
 const requestLimit = 16 * 1024 * 1024;
 const errorBodyLimit = 64 * 1024;
 const failureLimit = 3;
-// A short transport outage can affect all models on the same route.
-// Let ordinary traffic try again after one minute, without a background request.
-const handshakePauseMs = 60_000;
-function handshakeClosed(status, payload) {
-  const error = payload?.error;
-  return status === 500 && error?.type === 'server_error' && error.code === 'internal_server_error' &&
-    typeof error.message === 'string' &&
-    /^Post "https:\/\/[^"\s]+": utls: TLS handshake: (?:unexpected )?EOF$/.test(error.message);
-}
 
 // Read only a bounded prefix before deciding whether a rejected request can be retried.
 // For longer errors the caller forwards the prefix followed by the unread stream.
@@ -75,6 +66,7 @@ const errorMessages = {
   invalid_key_or_disabled_account: '密钥无效或绑定账号已停用。请检查本地接入配置。',
   upstream_header_timeout: '等待账号实例返回响应头超时。此请求可能已送达，网关没有因超时重发。',
   bound_account_unavailable: '与本地账号实例的连接失败。请检查该实例的运行状态。',
+  rate_limited: '上游限流，等待期结束后由后续请求再试。请按 Retry-After 重试。',
 };
 
 function respond(res, status, code, message = errorMessages[code] ?? code) {
@@ -102,6 +94,13 @@ function endToEndHeaders(source, names) {
 
 const digest = (auth, kind, value) => createHmac('sha256',auth).update('uma/'+kind+'/v1/').update(value).digest('hex');
 const identifier = value => typeof value === 'string' && value.trim() || undefined;
+
+// Only stateless Chat options can cross an identity boundary. Unknown/vendor
+// options keep the old routing path rather than guessing what state they refer to.
+const chatFields = new Set(['model','messages','temperature','top_p','max_tokens','max_completion_tokens',
+  'stream','stream_options','stop','n','presence_penalty','frequency_penalty','logit_bias','logprobs',
+  'top_logprobs','response_format','seed','tools','tool_choice','parallel_tool_calls','user','service_tier',
+  'metadata','reasoning_effort','verbosity','prompt_cache_key','prompt_cache_retention','store','background']);
 
 function sessionRoute(headers, body, auth, responses, pooled, hasTurnState) {
   if (!body) return { body };
@@ -136,13 +135,19 @@ function sessionRoute(headers, body, auth, responses, pooled, hasTurnState) {
   const remoteState = Boolean(hasTurnState || payload.conversation || payload.encrypted_content ||
     (!responses && payload.previous_response_id) || resourceTool);
   const canMoveHistory = pooled && !remoteState && !payload.background;
+  const hostedTools = Array.isArray(payload.tools) && payload.tools.some(tool =>
+    ['mcp','computer','computer_use_preview','code_interpreter','image_generation'].includes(tool?.type));
+  const fn = tool => tool?.type === 'function' && only(tool,['type','function']) && typeof tool.function?.name === 'string';
+  const choice = payload.tool_choice;
+  const recoverable = !responses && !remoteState && !payload.background && (payload.n ?? 1) === 1 &&
+    Object.keys(payload).every(field=>chatFields.has(field)) && (payload.tools == null || (Array.isArray(payload.tools) &&
+      payload.tools.every(t=>fn(t) && only(t.function,['name','description','parameters','strict'])))) &&
+    (choice == null || ['none','auto','required'].includes(choice) || (fn(choice) && only(choice.function,['name'])));
   const links = !responses && Array.isArray(payload.messages)
-    ? chatLinks(auth,payload.messages,canMoveHistory ? standaloneMessage : undefined) : null;
+    ? chatLinks(auth,payload.messages,(canMoveHistory || recoverable) ? standaloneMessage : undefined,{recoverable,pooled}) : null;
   const opaque = remoteState || (responses ? payload.input != null && !standaloneInput :
     Boolean(links && !links.portable && !payload.messages.every(standaloneMessage)));
   const pinned = Boolean(parent || opaque || payload.background || (responses && sessionId && !standaloneInput));
-  const hostedTools = Array.isArray(payload.tools) && payload.tools.some(tool =>
-    ['mcp','computer','computer_use_preview','code_interpreter','image_generation'].includes(tool?.type));
   if (session && !Object.hasOwn(payload,'prompt_cache_key') &&
       (!responses || (pooled && payload.input != null && !parent))) {
     const start = body.indexOf(123)+1;
@@ -160,7 +165,8 @@ export function gateway({
   root = rootDir, accounts = () => readAccounts(root), backendKey = id => readBackendKey(root, id),
   authorizeKey, connectExecutor, poolAuthorize, poolAvailable = () => true, allowFailover = () => false,
   onFailover = () => {}, onResult = () => {}, observeUsage = false, onRequest,
-  responseHeaderTimeoutMs = 120_000, now = Date.now, health = createHealth({ root, now }),
+  responseHeaderTimeoutMs = 120_000, rateRetryMaxWaitMs = 10_000, rateRetryMarginMs = 50,
+  now = Date.now, health = createHealth({ root, now }),
   identity = id => routingIdentity(root, id), policy = createPolicy({ root, now }), quotaHint = () => null, quotaForecast = () => null, persistBindings = false, recoveryConfig, qualityConfig = qualityFromEnv(),
 } = {}) {
   const maxConcurrent = Number(process.env.UMA_ACCOUNT_MAX_CONCURRENT ?? 2);
@@ -183,24 +189,41 @@ export function gateway({
     };
   }
   const availability = persistBindings ? quotaAvailability(root) : null;
-  function headroom(row, lookup, owner) {
-    const saved = lookup?.get(row.id)?.get(owner ?? identity(row.id));
-    if (saved === true) return 0;
+  function headroom(row, saved) {
+    if (saved?.blocked === true) return 0;
     try {
       const hint = quotaHint(row);
-      if (saved === false && hint === 0) return null; // Another process confirmed recovery.
+      if (saved?.blocked === false && hint === 0) return null; // Another process confirmed recovery.
       if (Number.isFinite(hint) && hint >= 0 && hint <= 100) return hint;
     } catch { /* Optional, read-only metadata. */ }
     return null;
   }
-  function quotaBlocked(row, owner) {
-    return headroom(row, availability?.snapshot(), owner) === 0;
+  function quotaHold(row, owner, snapshot = availability?.snapshot({ details: true })) {
+    const saved = snapshot?.get(row.id)?.get(owner);
+    return headroom(row, saved) === 0 ? saved ?? {} : null;
+  }
+  function respondQuota(res, holds, message) {
+    const at = now();
+    const earliest = Math.min(...holds.map(hold => hold.retryAt > at ? hold.retryAt : Infinity));
+    if (Number.isFinite(earliest)) res.setHeader('retry-after', Math.ceil((earliest - at) / 1000));
+    return respond(res, 429, 'quota_exhausted', message);
   }
   // One upstream quota domain. New keys, accounts and session IDs do not reset it.
   const pendingRates = new Set();
+  // An official per-account reading already holds that account out of dispatch, so
+  // its quota fault must not idle accounts that still have quota. Only a shared
+  // limit or an unowned one belongs to the whole domain.
   function domainFaults() {
     const {storageOK, faults} = health.readSnapshot();
-    return storageOK === true ? faults.filter(f => f.reason === 'quota' || f.reason === 'rate') : null;
+    if (storageOK !== true) return null;
+    let held;
+    function perAccountHeld(fault) {
+      if (fault.reason !== 'quota' || !fault.owner || fault.shared || fault.pending || fault.probing) return false;
+      // An unreadable quota store keeps the conservative pool-wide restriction.
+      if (!held) { try { held = availability?.snapshot() ?? new Map(); } catch { held = new Map(); } }
+      return held.get(fault.id)?.get(fault.owner) === true;
+    }
+    return faults.filter(f => (f.reason === 'quota' || f.reason === 'rate') && !perAccountHeld(f));
   }
   function domainBlocked(res, faults = domainFaults()) {
     if (!faults) {
@@ -224,7 +247,7 @@ export function gateway({
     const row = accounts().find(candidate => candidate.id === id);
     if (!row?.enabled || !validPort(row.port) || !poolAvailable(row) || !policy.permits(id, 'probe') || !tagAllowsProbe(id)) return false;
     const owner = identity(id);
-    try { return Boolean(owner) && !quotaBlocked(row, owner); }
+    try { return Boolean(owner) && !quotaHold(row, owner); }
     catch { return false; }
   }
   function reserveProbe({ id, model, path, body }, manual = false) {
@@ -253,35 +276,30 @@ export function gateway({
   // keep their own count. Include the owner so replacing an account starts fresh.
   const streaks = new Map();
   const retryWindows = new Map();
-  function waiting(...parts) {
-    const key = JSON.stringify(parts);
+  function waiting(id, model) {
+    const key = JSON.stringify([id, model]);
     const until = retryWindows.get(key);
-    const remaining = until - now();
-    if (remaining > 0) return Math.ceil(remaining / 1000);
+    if (until > now()) return Math.ceil((until - now()) / 1000);
     retryWindows.delete(key);
     return 0;
-  }
-  function handshakeWait(id, owner) {
-    const seconds = waiting(id, owner, 'tls');
-    return seconds && allowFailover(500, 'connection') ? seconds : 0;
   }
   function nextPoolAccount(excluded, preferred, model, generate, pinned = false, hasTask = false, trial = null) {
     const rules = tags.snapshot();
     const ordered = accounts().filter(row =>
       !excluded?.has(row.id) && (!trial || trial.has(row.id)) && validId(row.id) && row.enabled && validPort(row.port) && policy.permits(row.id, 'pool') && poolAvailable(row) && rules.allows(row.id));
-    const lookup = generate && availability ? availability.snapshot() : undefined;
-    const hints = new Map(ordered.map(row => [row.id, headroom(row, lookup) ?? -1]));
+    const lookup = generate ? availability?.snapshot({ details: true }) : undefined;
+    const hints = new Map(ordered.map(row => [row.id, headroom(row, lookup?.get(row.id)?.get(identity(row.id))) ?? -1]));
     const forecasts = new Map(ordered.map(row => [row.id, quotaForecast(row)]));
     const current = preferred || activeAccount;
     const urgent = id => forecasts.get(id)?.urgent === true;
     const risk = id => urgent(id) || forecasts.get(id)?.risk === true;
     const newTask = hasTask && !preferred;
-    const move = !pinned && risk(current);
+    const move = !preferred && (newTask ? risk(current) : urgent(current));
     const safer = id => hints.get(id) > 0 && !risk(id);
     // Existing chats outrank soft tag preferences. New chats avoid a window
     // predicted to run out before reset. Unknown readings never force a move.
     const tier = id => {
-      if (id === preferred && !move) return 4;
+      if (id === preferred) return 4;
       if ((move || (newTask && !current)) && safer(id)) return 3;
       if (move && id === current) return 2;
       return 1;
@@ -306,7 +324,6 @@ export function gateway({
       try { key = backendKey(row.id, row.port); }
       catch { continue; }
       const owner = identity(row.id);
-      if (generate && handshakeWait(row.id, owner)) continue;
       const settle = reserve(row.id, model, generate, trial);
       if (settle) return { row, key, settle, owner, reason: reason(row.id) };
     }
@@ -393,10 +410,15 @@ export function gateway({
     const track = generate && typeof onRequest === 'function';
     const protocol = messages ? 'messages' : responses ? 'responses' : 'chat_completions';
     let task = route.session, routeReason = pooled ? null : 'fixed';
+    // A recovery branch has its own task. Membership is per (session, branch),
+    // not a mutable "latest branch" pointer: concurrent tabs cannot evict each other.
+    const branchKey = branch => digest(scope,'chat-session-branch',route.session + ':' + branch);
+    let recoveryTask;
     const pinned = Boolean(route.pinned || route.links?.toolContinuation);
     const exhausted = new Set();
     const anonymous = new Map();
     const outcomes = [];
+    let waitForSlot = false, slotChecks = 0;
     function streakKey(account, owner) {
       return JSON.stringify([task, account, owner]);
     }
@@ -479,38 +501,45 @@ export function gateway({
         respond(res,409,'task_conflict','聊天标识与上一条响应不匹配，请检查会话。');
         return false;
       }
-      if (route.links?.hasToolLinks) {
-        const links = route.links.owners(bindings) ?? [];
-        const known = links.filter(Boolean);
-        if (!route.links.portable && (!known.length || known.length !== links.length))
+      const history = route.links;
+      const tool = history?.hasToolLinks;
+      const inspectReply = history && route.singleChoice && (!task || (history.recovery && route.session &&
+        identityIssue(bindings.get('task',route.session),fixedId)));
+      if (tool || inspectReply) {
+        const links = history.owners(bindings) ?? [];
+        const known = links.filter(Boolean), first = known[0];
+        // Keep existing standalone, fully closed batches usable without affinity;
+        // never interpret a partly known batch or remotely stateful tools as new.
+        if (tool && (first ? known.length !== links.length : !(history.recovery || history.inlineBatch)))
           return rejectOwner('owner_missing');
-        const [first] = known;
-        for (const link of known) {
-          const issue = identityIssue(link,fixedId);
-          if (issue) return rejectOwner(issue);
-          if (link.account !== first.account || link.owner !== first.owner || link.task !== first.task)
-            return rejectOwner('owner_ambiguous');
-        }
+        if (known.some(link=>link.account !== first.account || link.task !== first.task || link.owner !== first.owner))
+          return rejectOwner('owner_ambiguous');
         if (first) {
-          if (route.explicit && task !== first.task) return rejectOwner('owner_changed');
-          task = route.links.resolve(bindings) || first.task;
-          if (!route.links.portable) {
-            const current = bindings.get('task',task);
-            const issue = identityIssue(current,fixedId);
-            if (issue) return rejectOwner(issue);
-            if (current.owner !== first.owner || current.account !== first.account) return rejectOwner('owner_changed');
-            preferred = first.account;
-            requiredOwner = first.owner;
-            return true;
+          const issue = identityIssue(first,fixedId);
+          if (issue && !(issue === 'owner_changed' && history.recovery)) return rejectOwner(issue);
+          if (route.explicit && first.task !== route.session) {
+            const member = bindings.get('link',branchKey(first.task));
+            if (member?.task !== first.task || !member.owner) return rejectOwner('owner_changed');
           }
-        }
-      } else if (!task && route.singleChoice && route.links) {
-        const link = route.links.owners(bindings)?.[0];
-        if (link) {
-          const issue = identityIssue(link,fixedId);
-          if (issue) return rejectOwner(issue);
-          task = route.links.resolve(bindings);
-          if (!task) return rejectOwner('owner_missing');
+          // The task must corroborate the link before a new branch is created;
+          // a legacy, pruned or conflicting task is not proof of replacement.
+          if (issue || history.toolContinuation) {
+            const current = bindings.get('task',first.task);
+            const currentIssue = identityIssue(current,fixedId);
+            if (currentIssue !== issue) return rejectOwner(currentIssue ?? 'owner_changed');
+            if (current?.account !== first.account || current.owner !== first.owner || current.task !== first.task)
+              return rejectOwner('owner_changed');
+          }
+          if (issue) task = recoveryTask ??= randomBytes(32).toString('hex');
+          else {
+            task = history.resolve(bindings);
+            if (!task) return rejectOwner('owner_missing');
+          }
+        } else if (history.recovery && route.session) {
+          // Fresh credential namespaces have no inbound link. An existing session
+          // with a verifiably replaced owner needs an independent task as well.
+          const old = bindings.get('task',route.session);
+          if (old && identityIssue(old,fixedId) === 'owner_changed') task = recoveryTask ??= randomBytes(32).toString('hex');
         }
       }
       if (parent?.task) task = parent.task;
@@ -536,7 +565,7 @@ export function gateway({
         if (!resolveBinding()) return;
         if (trial && preferred && !trial.has(preferred)) { domainBlocked(res, sharedFaults); return; }
         const previousRow = preferred && accounts().find(row => row.id === preferred);
-        const usable = previousRow?.enabled && poolAvailable(previousRow) && !quotaBlocked(previousRow, requiredOwner);
+        const usable = previousRow?.enabled && poolAvailable(previousRow) && !quotaHold(previousRow, requiredOwner);
         const canMove = generate && preferred && !pinned && !trial;
         const previouslyFailed = canMove && failures(preferred, requiredOwner) >= failureLimit;
         if (previouslyFailed) exhausted.add(preferred);
@@ -547,7 +576,11 @@ export function gateway({
           return respond(res,503,'pool_unavailable','原账号暂时繁忙，请在等待期结束后重试。');
         }
         if (generate && usable && !exhausted.has(preferred) && full(preferred)) {
-          if (canMove) {
+          if (canMove && allowFailover(503, 'busy') && ++slotChecks <= failureLimit) {
+            if (failed(preferred, requiredOwner) < failureLimit) {
+              waitForSlot = true;
+              return false;
+            }
             exhausted.add(preferred);
           } else {
             routeReason = 'busy';
@@ -566,23 +599,20 @@ export function gateway({
         if (!destination) {
           if (trial) { domainBlocked(res, sharedFaults); return; }
           if (preferred && route.pinned) routeReason = 'pinned';
-          const candidates = accounts().filter(row => row.enabled && poolAvailable(row) && (!pinned || !preferred || row.id === preferred));
+          const candidates = accounts().filter(row => row.enabled && validId(row.id) && validPort(row.port) &&
+            !exhausted.has(row.id) && policy.permits(row.id, 'pool') && poolAvailable(row) && (!pinned || !preferred || row.id === preferred));
           const rules = tags.snapshot();
           const eligible = candidates.filter(row => rules.allows(row.id));
           if (candidates.length && !eligible.length) {
             emitRequest('tag_unavailable');
             return respond(res, 503, 'tag_unavailable', '候选账号均受标签限制。请检查暂停设置、每日上限或小量测试时段。');
           }
-          if (generate && eligible.length && eligible.every(row => quotaBlocked(row, identity(row.id)))) {
+          const lookup = generate && eligible.length ? availability?.snapshot({ details: true }) : undefined;
+          const holds = generate ? eligible.map(row => quotaHold(row, identity(row.id), lookup)) : [];
+          if (holds.length && holds.every(Boolean)) {
             routeReason = 'empty';
             emitRequest('quota_exhausted');
-            return respond(res,429,'quota_exhausted','候选账号额度已耗尽，等待官方刷新确认恢复。');
-          }
-          const pauses = generate ? eligible.map(row => handshakeWait(row.id, identity(row.id))) : [];
-          if (pauses.length && pauses.every(seconds => seconds > 0)) {
-            res.setHeader('retry-after', String(Math.min(...pauses)));
-            emitRequest('pool_unavailable');
-            return respond(res,503,'pool_unavailable','可选线路的 TLS 握手中断，请稍后重试。');
+            return respondQuota(res, holds, '候选账号额度已耗尽，等待官方刷新确认恢复。');
           }
           const detail = health.unavailable(eligible.map(row => row.id), model);
           if (detail.wait !== null) res.setHeader('retry-after', detail.wait);
@@ -608,9 +638,10 @@ export function gateway({
         if (!resolveBinding(id)) return;
         if (trial && (!trial.has(id) || !poolAvailable(row))) { domainBlocked(res, sharedFaults); return; }
         const owner = identity(id);
-        if (generate && quotaBlocked(row, owner)) {
+        const hold = generate && quotaHold(row, owner);
+        if (hold) {
           if (row.enabled) quotaForecast(row);
-          return respond(res, 429, 'quota_exhausted', '账号额度不可用，等待官方刷新确认恢复。');
+          return respondQuota(res, [hold], '账号额度不可用，等待官方刷新确认恢复。');
         }
         const delay = generate && waiting(id, model);
         if (delay) {
@@ -661,9 +692,19 @@ export function gateway({
       return true;
     }
     try {
-      const selected = (task || route.parent || route.links)
-        ? bindings.atomic(selectDestination) : selectDestination();
-      if (!selected) return;
+      for (;;) {
+        waitForSlot = false;
+        const selected = (task || route.parent || route.links)
+          ? bindings.atomic(selectDestination) : selectDestination();
+        if (selected) break;
+        if (!waitForSlot) return;
+        // Release the binding transaction while waiting. Recheck permissions,
+        // ownership and capacity because another request may have finished.
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (res.destroyed) return;
+        task = route.session;
+        preferred = requiredOwner = trial = undefined;
+      }
     } catch (error) {
       destination?.settle?.(null,false);
       if (error.code === 'quota_state_unavailable') return quotaStorageError();
@@ -694,19 +735,84 @@ export function gateway({
       if (observeUsage) onResult({ id: currentId, status, path, ...(status === 429 && retryAfter !== undefined && { retryAfter }), ...fields });
       else if (!fields.interrupted) onResult({ id: currentId, status });
     }
-    let pendingMove;
+    let pendingMove, limitRetryTimer;
     const attempts = new Map();
+    // Without an upstream hint the health store applies its own doubled pause,
+    // so read the authoritative window back instead of inventing one here.
+    function limitDeadline() {
+      if (failure.until > now()) return failure.until;
+      const fault = health.snapshot().find(candidate => candidate.id === currentId &&
+        (candidate.model === null || candidate.model === model) &&
+        (candidate.reason === 'rate' || candidate.reason === 'quota'));
+      return fault?.until && fault.until > now() ? fault.until : null;
+    }
+    function retryAgain(deadline) {
+      const wait = deadline - now() + rateRetryMarginMs;
+      const row = accounts().find(candidate => candidate.id === currentId);
+      return wait >= 0 && wait <= rateRetryMaxWaitMs && (attempts.get(currentId) ?? 0) < 2 &&
+        Boolean(row) && poolAvailable(row) && identity(row.id) === currentOwner;
+    }
+    // A rate limit rejects the request before any generation work starts, so the
+    // same account can be tried once more after the stated window without
+    // duplicating output. Longer windows are handed back with Retry-After and
+    // the next real request performs the single trial instead.
+    function retryLimited(status) {
+      counted = true;
+      const deadline = limitDeadline();
+      if (!deadline) return false;
+      const key = JSON.stringify([currentId, model]);
+      retryWindows.set(key, Math.max(deadline, retryWindows.get(key) ?? 0));
+      if (!retryAgain(deadline)) {
+        res.setHeader('retry-after', String(Math.max(1, Math.ceil((deadline - now()) / 1000))));
+        return false;
+      }
+      // Release our own slot now; the retry re-runs the normal dispatch so it
+      // reserves the same account through the existing single-trial path.
+      settle(null, false);
+      retried = true;
+      result(status, { retried: true });
+      pendingRates.delete(res);
+      limitRetryTimer = setTimeout(() => {
+        limitRetryTimer = undefined;
+        if (res.destroyed || res.headersSent) return;
+        upstreamStatus = retryAfter = failure = undefined;
+        counted = deferCooldown = false;
+        let selected;
+        try {
+          // The pause is due now, so this re-dispatch is the documented single trial.
+          trial = health.trialAccounts();
+          selected = (task || route.parent || route.links)
+            ? bindings.atomic(selectDestination) : selectDestination();
+        } catch (error) {
+          if (error.code === 'quota_state_unavailable') return quotaStorageError();
+          if (!res.headersSent && !res.destroyed) respond(res, 503, 'binding_unavailable');
+          return;
+        }
+        if (selected) return forward(destination);
+        if (res.headersSent || res.destroyed) return;
+        res.setHeader('retry-after', String(Math.max(1, Math.ceil((deadline - now()) / 1000))));
+        respond(res, 429, 'rate_limited');
+      }, deadline - now() + rateRetryMarginMs);
+      limitRetryTimer.unref?.();
+      return true;
+    }
     function retryRejected(status, expired = false) {
       if (!generate || trial || !pooled || res.destroyed || res.headersSent || !failure) return false;
       const authRejected = failure.reason === 'auth' && status === 401 && expired;
-      if (!authRejected && !failure.replay) return false;
+      // A rate limit stops the request before the upstream starts generating, so
+      // waiting for the stated window and trying the same account once cannot
+      // duplicate output. It is not failover: the account never changes, because
+      // switching accounts would sidestep the limit instead of honoring it.
+      const limited = failure.reason === 'rate';
+      if (!authRejected && !limited && !failure.replay) return false;
       if (route.hostedTools && status >= 500 && failure.reason !== 'connection') return false;
+      if (limited) return retryLimited(status);
       if (!allowFailover(status, failure.reason)) return false;
 
       const row = accounts().find(candidate => candidate.id === currentId);
       let unavailable;
       try {
-        unavailable = !row?.enabled || !poolAvailable(row) || quotaBlocked(row, currentOwner);
+        unavailable = !row?.enabled || !poolAvailable(row) || quotaHold(row, currentOwner);
       } catch {
         quotaStorageError();
         return true;
@@ -822,13 +928,18 @@ export function gateway({
           // the replacement has actually completed the request.
           if (actual && actual.account !== row.id) pendingMove = actual;
           else bindings.put('task',task,task,row.id,owner);
+          if (!actual && route.explicit && task === recoveryTask)
+            bindings.put('link',branchKey(task),task,row.id,owner);
         }
       }
       try {
-        if (generate && quotaBlocked(row, owner)) {
+        const hold = generate && quotaHold(row, owner);
+        if (hold) {
           settle(null, false);
+          const issue = identityIssue({ account: row.id, owner });
+          if (issue) return rejectOwner(issue);
           emitRequest('quota_exhausted');
-          return respond(res, 429, 'quota_exhausted', '账号额度已耗尽，等待官方刷新确认恢复。');
+          return respondQuota(res, [hold], '账号额度已耗尽，等待官方刷新确认恢复。');
         }
         const issue = bindTask ? bindings.atomic(commitDispatch) : commitDispatch();
         if (issue) { settle(null,false); return rejectOwner(issue); }
@@ -866,7 +977,9 @@ export function gateway({
         const receivedAt = now();
         let errorBody;
         if ([400, 401, 403, 404, 429, 500, 502, 503].includes(upstreamStatus)) {
-          failure = failureOf(upstreamStatus, null, incoming.headers, receivedAt);
+          const limitHeaders = { ...endToEndHeaders(incoming.headers, ['retry-after', 'retry-after-ms']),
+            'x-ratelimit-scope': incoming.headers['x-ratelimit-scope'] };
+          failure = failureOf(upstreamStatus, null, limitHeaders, receivedAt);
           if (failure?.reason === 'rate') {
             pendingRates.add(res);
             refineLimit = health.beginLimit(currentId, model, failure, healthAttempt, receivedAt);
@@ -890,15 +1003,7 @@ export function gateway({
             if (incoming.readableEnded && errorBody.length <= errorBodyLimit) {
               let payload;
               try { payload = JSON.parse(errorBody); } catch { /* A plain 429 still signals rejection. */ }
-              if (pooled && generate && !trial && retryAfter === undefined && handshakeClosed(upstreamStatus, payload) &&
-                  allowFailover(upstreamStatus, 'connection')) {
-                // The final error cannot rule out earlier work by the executor.
-                // Preserve this response. Only later dispatches avoid the affected route.
-                const key = JSON.stringify([currentId, currentOwner, 'tls']);
-                retryWindows.set(key, Math.max(retryWindows.get(key) ?? 0, now() + handshakePauseMs));
-                counted = true;
-              }
-              failure = failureOf(upstreamStatus, payload, incoming.headers, receivedAt);
+              failure = failureOf(upstreamStatus, payload, limitHeaders, receivedAt);
               if (refineLimit) {
                 refineLimit(failure);
                 refineLimit = null;
@@ -914,6 +1019,10 @@ export function gateway({
             refineLimit();
             refineLimit = null;
           }
+          // writeHead takes precedence over setHeader; publish the resolved hint
+          // in the forwarded headers, not just on the local response object.
+          const seconds = Math.ceil((failure?.until - now()) / 1000);
+          if (upstreamStatus === 429 && seconds > 0) safe['retry-after'] = retryAfter = String(seconds);
         }
         res.writeHead(incoming.statusCode, safe);
         res.flushHeaders();
@@ -1023,6 +1132,7 @@ export function gateway({
       finish();
     });
     res.once('close', () => {
+      if (limitRetryTimer) { clearTimeout(limitRetryTimer); limitRetryTimer = undefined; }
       refineLimit?.();
       pendingRates.delete(res);
       if (trial) active?.destroy();

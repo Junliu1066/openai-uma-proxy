@@ -31,49 +31,79 @@ function previous(auth,messages) {
 
 // A complete inline transcript can travel with the request. Only the latest
 // assistant turn is useful for affinity after an earlier account migration.
-function inlineHistory(auth,messages,standaloneMessage) {
+function inlineHistory(auth,messages,standaloneMessage,recoverable) {
   const pending = new Set();
-  let latest, hasTools = false;
+  const seen = new Set();
+  let latest, originalTask = false, sawAssistant = false;
   const only = (obj,fields) => Object.keys(obj).every(field=>fields.includes(field));
   for (const message of messages) {
+    // Recovery is narrower than normal affinity: require inline text, not media
+    // URLs, and an original user turn before any assistant or tool exchange.
+    if (recoverable) {
+      const content = message?.content;
+      const parts = Array.isArray(content) && content.every(p => ['text','input_text','output_text'].includes(p?.type) && typeof p.text === 'string');
+      const hasText = typeof content === 'string' ? Boolean(content.trim()) : parts && content.some(p => p.text.trim());
+      if (message?.role === 'user' && !sawAssistant && hasText) originalTask = true;
+      if (message?.role === 'assistant') sawAssistant = true;
+      if (!(typeof content === 'string' || parts || (content == null && message?.role === 'assistant' && message.tool_calls?.length)) ||
+          (message?.role === 'assistant' && !message.tool_calls?.length && !hasText)) recoverable = false;
+    }
     if (message?.role === 'tool') {
       if (!only(message,['role','tool_call_id','content','name']) ||
           !standaloneMessage({role:'user',content:message.content}) ||
           !pending.delete(message.tool_call_id)) return;
       continue;
     }
-    if (pending.size) return;
-    if (message?.role === 'assistant') latest = message;
+    // Only plain assistant reasoning is inline; signatures, objects and unknown
+    // fields still take the conservative path. Do not change the forwarded body.
+    let plain = message;
+    if (message?.role === 'assistant' && Object.hasOwn(message,'reasoning_content')) {
+      const {reasoning_content,...rest} = message;
+      if (reasoning_content !== null && typeof reasoning_content !== 'string') return;
+      plain = rest;
+    }
     if (!message?.tool_calls?.length) {
-      if (!standaloneMessage(message)) return;
+      if (!standaloneMessage(plain)) return;
+      // A progress message between parallel results is not a new affinity anchor.
+      if (pending.size && !(typeof plain.content === 'string' || plain.content.every(p=>['text','input_text','output_text'].includes(p.type)))) return;
+      if (!pending.size && message.role === 'assistant') latest = message;
       continue;
     }
-    if (message.role !== 'assistant' || !Array.isArray(message.tool_calls) || message.tool_calls.length > 128 ||
-        !only(message,['role','content','name','tool_calls']) ||
+    if (pending.size || message.role !== 'assistant' || !Array.isArray(message.tool_calls) || message.tool_calls.length > 128 ||
+        !only(plain,['role','content','name','tool_calls']) ||
         !standaloneMessage({role:'assistant',content:message.content ?? ''})) return;
+    latest = message;
     for (const call of message.tool_calls) {
       if (call?.type !== 'function' || !only(call,['id','type','function','index']) ||
           (call.index !== undefined && !Number.isInteger(call.index)) ||
           !call.function || !only(call.function,['name','arguments']) ||
           typeof call.function.name !== 'string' || !call.function.name ||
-          typeof call.function.arguments !== 'string' || !toolKey(auth,call.id) ||
-          pending.has(call.id)) return;
+          typeof call.function.arguments !== 'string' || typeof call.id !== 'string' ||
+          !call.id || call.id.length > 512 || seen.has(call.id)) return;
+      seen.add(call.id);
       pending.add(call.id);
     }
-    hasTools = true;
   }
-  if (hasTools && !pending.size) return previous(auth,[latest]);
+  // Incomplete batches need owner proof for every sibling, including siblings
+  // already answered. Completed older batches do not supply current references.
+  const recovery = Boolean(recoverable && originalTask && sawAssistant && !pending.size);
+  if (seen.size || recovery) return {...previous(auth,[latest]), portable:seen.size > 0 && !pending.size, recovery,
+    inlineBatch:Boolean(recoverable && seen.size && !pending.size && messages.at(-1)?.role === 'tool')};
 }
 
-export function chatLinks(auth,messages,standaloneMessage) {
-  const inline = standaloneMessage ? inlineHistory(auth,messages,standaloneMessage) : null;
-  const prior=inline ?? previous(auth,messages);
+export function chatLinks(auth,messages,standaloneMessage,{recoverable=false, pooled=true}={}) {
+  const inline = standaloneMessage ? inlineHistory(auth,messages,standaloneMessage,recoverable) : null;
+  // Fixed-account calls only gain portability for a fully validated recovery;
+  // otherwise keep the original all-references owner check.
+  const prior = (pooled || inline?.recovery ? inline : null) ?? previous(auth,messages);
   let source='seed';
   return {
     get source(){return source;},
-    portable:Boolean(inline),
+    portable:Boolean(prior.portable),
+    recovery:Boolean(prior.recovery),
+    inlineBatch:Boolean(prior.inlineBatch),
     hasToolLinks:prior.source === 'tool',
-    get toolContinuation(){return !inline && prior.source === 'tool';},
+    get toolContinuation(){return !prior.portable && prior.source === 'tool';},
     owners(store) { return prior.keys.length <= 128 ? prior.keys.map(k=>store.get('link',k)) : null; },
     resolve(store) {
       if (!prior.keys.length || prior.keys.length>128) return;

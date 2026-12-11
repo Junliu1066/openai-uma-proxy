@@ -2,7 +2,7 @@ import { executorConnection } from './executor-socket.mjs';
 import { setTeamFast } from '../pool/team-fast.mjs';
 import { umaStatus } from '../compat/uma-status.mjs';
 import { readTags, changeTags } from './tags.mjs';
-import { requiredQualityModel, qualityModel, questions, qualityFile, answer, publishProbe, lookupProbe } from './quality.mjs';
+import { requiredQualityModel, qualityModel, questions, qualityFile, qualityRateLimit, answer, publishProbe, lookupProbe } from './quality.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
@@ -102,10 +102,11 @@ function watchLoginLines(stdout, onLine) {
 }
 
 export class AdminError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, retryAfter) {
     super(message);
     this.status = status;
     this.code = code;
+    if (status === 429 && Number.isSafeInteger(retryAfter) && retryAfter >= 0) this.retryAfter = retryAfter;
   }
 }
 
@@ -732,12 +733,13 @@ export function createAdminService({
     }
   }
 
-  async function readModels(port, key, waitForRegistration, cancel) {
+  async function readModels(port, key, waitForRegistration, { cancel, diagnoseRateLimit = false } = {}) {
     const deadline = performance.now() + 10_000;
     for (;;) {
       const response = await loopbackRequest(port, '/v1/models', { key, cancel });
-      const models = await modelIds(response);
       const status = response.statusCode;
+      if (status === 429 && diagnoseRateLimit) return { status, models: [], rateLimit: await qualityRateLimit(response) };
+      const models = await modelIds(response);
       if (models.length || !waitForRegistration || status !== 200 || closing || performance.now() >= deadline) {
         return { status, models };
       }
@@ -1159,7 +1161,8 @@ export function createAdminService({
       }
       try {
         if (diagnostic) key = backendKey(id);
-        const { status: catalogStatus, models: available } = await readModels(port, key, diagnostic, cancel);
+        const { status: catalogStatus, models: available, rateLimit } = await readModels(port, key, diagnostic, { cancel, diagnoseRateLimit: true });
+        if (rateLimit) throw new AdminError(429, 'quality_catalog_unavailable', rateLimit.error, rateLimit.retryAfter);
         if (catalogStatus !== 200) throw new AdminError(502, 'quality_catalog_unavailable',
           `账号模型目录查询失败（HTTP ${catalogStatus}），无法判断模型是否可用。本次未发题、未评分。`);
         const chosen = qualityModel(available);
@@ -1168,7 +1171,7 @@ export function createAdminService({
         const path = '/v1/responses';
         const send = (body, timeout) => loopbackRequest(port, path, { key, body, timeout, cancel });
         const first = await answer(send, chosen, questions[0], 150_000, 8192);
-        if (first.error) throw new AdminError(502, 'quality_request_failed', first.error);
+        if (first.error) throw new AdminError(first.status === 429 ? 429 : 502, 'quality_request_failed', first.error, first.retryAfter);
         const raw = first.text?.trim();
         const grade = !raw || !/^[+-]?[0-9]+$/.test(raw) ? '未判定' : /^\+?0*21$/.test(raw) ? '通过' : '未通过';
         if (owner !== routingIdentity(root,id)) throw new AdminError(409, 'quality_account_changed', '账号或工作区已变化，请重新评测。');

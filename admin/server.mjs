@@ -167,7 +167,12 @@ export function createAdminServer({ root = defaultRoot, service = createAdminSer
       throw new AdminError(404, 'not_found', '路径不存在。');
     } catch (error) {
       if (res.destroyed) return;
-      if (error instanceof AdminError) return send(res, error.status, { error: { code: error.code, message: error.message } });
+      if (error instanceof AdminError) {
+        if (error.status === 429 && Number.isSafeInteger(error.retryAfter) && error.retryAfter >= 0) {
+          res.setHeader('retry-after', String(error.retryAfter));
+        }
+        return send(res, error.status, { error: { code: error.code, message: error.message } });
+      }
       send(res, 500, { error: { code: 'admin_error', message: '管理服务操作失败，请检查本地状态。' } });
     }
   });

@@ -79,6 +79,7 @@ function offlineLoginProject(temporary, root, stub) {
   const moduleCopy = join(project, 'pool', 'accounts.mjs');
   copyFileSync(modulePath, moduleCopy);
   copyFileSync(new URL('./auto-egress.mjs',import.meta.url), join(project,'pool','auto-egress.mjs'));
+  copyFileSync(new URL('./exit-ip.mjs',import.meta.url), join(project,'pool','exit-ip.mjs'));
   copyFileSync(new URL('./workspace-identity.mjs',import.meta.url), join(project,'pool','workspace-identity.mjs'));
   mkdirSync(join(project,'admin'));
   writeFileSync(join(project,'admin','workspaces.mjs'), "export async function workspaceChoice(record, env, id) { return {account_id:id,plan_type:'team'} }");

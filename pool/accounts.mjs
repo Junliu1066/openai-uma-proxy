@@ -1,5 +1,6 @@
-import { requireWorkspace, matches } from './workspace-identity.mjs';
-import { automatic, reserveExits, ExitError } from './auto-egress.mjs';
+import { publishVerifiedLogin, requireWorkspace, matches } from './workspace-identity.mjs';
+import { automatic, reserveExits, repointExit, settings as exitSettings, ExitError } from './auto-egress.mjs';
+import { autoBindExits } from './exit-ip.mjs';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isIPv4 } from 'node:net';
@@ -19,7 +20,7 @@ export const bridgeEnv = () => ({ ...process.env, PATH: `${dirname(process.execP
 const firstPort = 18400;
 const lastPort = 19499;
 const catalog = 'accounts.json';
-const usage = '用法：node pool/accounts.mjs [--root PATH] list | slots | add ID... | enable ID... | disable ID... | remove ID | login ID | serve ID | bind ID PROXY_PORT LOCALE TIMEZONE | sync-egress | check-egress | verify-egress [ID...]';
+const usage = '用法：node pool/accounts.mjs [--root PATH] list | slots | add ID... | enable ID... | disable ID... | remove ID | login ID | serve ID | bind ID PROXY_PORT LOCALE TIMEZONE | sync-egress | check-egress | verify-egress [ID...] | auto-ip [--dry-run] [ID...]';
 const exec = promisify(execFile);
 export const proxyFor = (environment) => `http://127.0.0.1:${environment.proxyPort}`;
 
@@ -637,6 +638,83 @@ async function removeRegistration(root, id, { purge = false, detachGroup, expect
   });
 }
 
+// 槽位表的节点标签必须跟随实际监听，否则之后按槽位分配会把账号又撞到同一个出口。
+function relabelSlots(root, moved) {
+  const path = join(root, 'egress.json');
+  const data = JSON.parse(readFileSync(path, 'utf8'));
+  let changed = false;
+  for (const change of moved) {
+    const slot = (data.slots || []).find(entry => entry.proxyPort === change.port);
+    if (!slot || !change.node || slot.node === change.node) continue;
+    slot.node = change.node;
+    changed = true;
+  }
+  if (!changed) return;
+  const temporary = join(root, `.egress-${randomUUID()}.tmp`);
+  const fd = openSync(temporary, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(temporary, path);
+  } catch (failure) {
+    try { unlinkSync(temporary); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    throw failure;
+  }
+}
+
+// 每个账号的出口公网 IP 必须互不重复；重复的账号自动改挂到未被占用、实测可用的节点。
+async function bindPublicIps(root, ids, { dryRun }) {
+  const { observer, slots } = readSlots(root);
+  const catalogue = readAccounts(root);
+  // 默认把"已绑定出口的账号"全算进来：停用账号此刻没流量，但它占着同一个公网 IP，
+  // 等它重新启用就会和正在服务的账号撞车，所以这种重复现在就该拆开。
+  const selected = ids.length > 0
+    ? ids.map(id => requireAccount(catalogue, id))
+    : catalogue.filter(row => row.environment);
+  const bound = selected.filter(row => row.environment);
+  if (bound.length === 0) throw new Error('没有已绑定出口的账号。');
+  const environment = new Map(bound.map(row => [row.id, row.environment]));
+  // 正在服务的账号优先留住现有出口，让停用账号去改挂。
+  const priorityOf = id => (catalogue.find(row => row.id === id)?.enabled ? 1 : 0);
+  const auto = automatic(root) ? exitSettings(root) : null;
+  if (!dryRun && !auto) throw new Error('未配置自动出口，无法自动改挂到其它节点。');
+  // 本次未选中的账号占着的公网 IP 同样不能作为改挂目标，否则启用后又撞回同一个 IP。
+  const chosen = new Set(bound.map(row => row.id));
+  const others = catalogue.filter(row => row.environment && !chosen.has(row.id));
+  const [observed, reservedRows] = await Promise.all([
+    observeEgresses(bound, { observer }),
+    others.length > 0 ? observeEgresses(others, { observer }) : [],
+  ]);
+  const report = await autoBindExits({
+    observations: observed.map(row => ({ id: row.id, port: environment.get(row.id).proxyPort, ip: row.ip })),
+    reserve: reservedRows.map(row => row.ip),
+    priorityOf,
+    regions: auto?.regions ?? [],
+    nodes: slots.map(slot => slot.node),
+    dryRun,
+    environmentOf: id => environment.get(id) ?? null,
+    repoint: request => repointExit(root, request),
+    observe: async port => parseObservation(await probeIp(proxyFor({ proxyPort: port }), observer)).ip,
+  });
+  if (!dryRun && report.moved.length > 0) {
+    const at = new Date().toISOString();
+    const records = report.results.filter(row => row.ip && !row.unverified)
+      .map(row => ({ id: row.id, ip: row.ip, sharedWith: row.sharedWith }));
+    await withCatalogLock(root, () => {
+      relabelSlots(root, report.moved);
+      return writeObservations(root, observationRecords(records, observer, at),
+        new Set(catalogue.map(row => row.id)));
+    });
+  }
+  // 显式点名的账号如果还没绑定出口，直接说明为什么没处理，不能装作处理过。
+  const skipped = selected.filter(row => !row.environment).map(row => row.id);
+  console.log(JSON.stringify({ ...report, skipped }, null, 2));
+  return report.failed.length > 0 ? 1 : 0;
+}
+
 async function main(args) {
   // Internal bridge. Verify the registration again at the script boundary so
   // invoking local.sh directly cannot override the assigned port or scope.
@@ -758,6 +836,13 @@ async function main(args) {
     });
     console.log('已为未绑定账号分配独立出口。');
     return 0;
+  }
+  if (command === 'auto-ip') {
+    const flags = ids.filter(id => id.startsWith('--'));
+    const wanted = ids.filter(id => !id.startsWith('--'));
+    if (flags.some(flag => flag !== '--dry-run')) throw new Error(usage);
+    if (!wanted.every(validId)) throw new Error('ID 须是 1–64 字符的小写 slug：字母和数字之间可用单个连字符。');
+    return bindPublicIps(root, wanted, { dryRun: flags.includes('--dry-run') });
   }
   if (command === 'add' && ids.length > 0) {
     if (!ids.every(validId)) throw new Error('ID 须是 1–64 字符的小写 slug：字母和数字之间可用单个连字符。');
@@ -1110,8 +1195,7 @@ export async function beginReauthorization(root, id, target) {
             requireWorkspace(updated);
             if (!target && !old.uma_workspace_selected) delete updated.uma_workspace_selected;
             writeFileSync(replacement, JSON.stringify(updated) + '\n', { mode: 0o600, flag: 'wx' });
-            renameSync(replacement, original.path);
-            rmSync(join(dir,'workspace-blocked'), {force:true});
+            publishVerifiedLogin(dir, replacement, original.path, true);
             committed = true;
           });
         },

@@ -9,6 +9,47 @@ function stream(events) {
     { statusCode:200, headers:{'content-type':'text/event-stream'} });
 }
 const textDelta = {type:'response.output_text.delta',delta:'19'};
+function rejection(body, headers = {}) {
+  return async () => Object.assign(Readable.from([Buffer.from(body)]), {
+    statusCode: 429, headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+test('quality 429 distinguishes gateway and upstream limits without exposing upstream text', async () => {
+  for (const [code, label] of [
+    ['upstream_domain_limit', /网关.*确认/], ['quota_exhausted', /账号.*额度/],
+    ['usage_limit_reached', /上游.*额度/], ['insufficient_quota', /上游.*额度/],
+    ['local_rpm_limit', /本地.*请求数/], ['local_tpm_limit', /本地.*Token/],
+    ['account_concurrency_limit', /并发/], ['rate_limit_exceeded', /上游.*限流/],
+    ['rate_limited', /上游.*限流/], ['private-unknown', /请求受限/],
+  ]) {
+    const send = rejection(JSON.stringify({error:{code, message:'private-marker'}}), {'retry-after':'17'});
+    const result = await answer(send, 'model', 'prompt', 500, 256);
+    assert.equal(result.status, 429);
+    assert.equal(result.retryAfter, 17);
+    assert.match(result.error, label);
+    assert.match(result.error, /17 秒/);
+    assert.doesNotMatch(result.error, /private/);
+    assert.equal(result.text, undefined);
+  }
+});
+
+test('quality 429 keeps header hints on unreadable bodies and does not invent deadlines', async () => {
+  for (const [body, header, encoding] of [
+    ['not JSON', 'invalid'], ['x'.repeat(17000), '9'], ['compressed', '9', 'gzip'],
+    ['{}', '-1'], ['{}', '0'], ['{}', '1e30'], ['{}', 'Sat, 01 Jan 2000 00:00:00 GMT'],
+  ]) {
+    const r = await answer(rejection(body, {'retry-after':header, 'content-encoding':encoding}), 'model', 'q', 500, 256);
+    assert.equal(r.status, 429);
+    assert.equal(r.retryAfter, ['0','9'].includes(header) ? Number(header) : undefined);
+    assert.match(r.error, /请求受限/);
+    assert.doesNotMatch(r.error, /not JSON|compressed|xxxx/);
+  }
+  const date = new Date(Date.now() + 30_000).toUTCString();
+  const r = await answer(rejection('{}', {'retry-after':date}), 'model', 'q', 500, 256);
+  assert.ok(r.retryAfter >= 28 && r.retryAfter <= 30);
+});
+
 test('an interrupted numeric answer is not scored', async () => {
   const result = await answer(stream([textDelta]),'model','prompt',500,256);
   assert.ok(result.error);
