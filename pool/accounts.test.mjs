@@ -12,7 +12,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { catalogRevision, checkEgress, deleteLocalAccount, disableForRemoval, readAccounts, validId } from './accounts.mjs';
+import { catalogRevision, checkEgress, deleteLocalAccount, disableForRemoval, readAccounts, validId,
+  distinctExits, observeEgresses, parseObservation, requireDistinct } from './accounts.mjs';
 
 const exec = promisify(execFile);
 const modulePath = fileURLToPath(new URL('./accounts.mjs', import.meta.url));
@@ -41,7 +42,8 @@ function provisionSlots(root, count = 64, extra = {}) {
     proxyPort: 17000 + index, node: `测试节点 ${index + 1}`,
     locale: 'en_US.UTF-8', timezone: 'UTC',
   }));
-  writeFileSync(join(root, 'egress.json'), JSON.stringify({ allowSharedIp: false, slots, ...extra }), { mode: 0o600 });
+  // These synthetic slots are not proxies. Never probe a host's real loopback services.
+  writeFileSync(join(root, 'egress.json'), JSON.stringify({ allowSharedIp: false, verifyEgress: 'off', slots, ...extra }), { mode: 0o600 });
 }
 
 function makeCli(script, root) {
@@ -78,12 +80,20 @@ function offlineLoginProject(temporary, root, stub) {
   mkdirSync(join(project, '.build'));
   const moduleCopy = join(project, 'pool', 'accounts.mjs');
   copyFileSync(modulePath, moduleCopy);
-  copyFileSync(new URL('./auto-egress.mjs',import.meta.url), join(project,'pool','auto-egress.mjs'));
-  copyFileSync(new URL('./exit-ip.mjs',import.meta.url), join(project,'pool','exit-ip.mjs'));
-  copyFileSync(new URL('./workspace-identity.mjs',import.meta.url), join(project,'pool','workspace-identity.mjs'));
-  mkdirSync(join(project,'admin'));
-  writeFileSync(join(project,'admin','workspaces.mjs'), "export async function workspaceChoice(record, env, id) { return {account_id:id,plan_type:'team'} }");
+  for (const name of [
+    'auto-egress', 'exit-ip', 'workspace-identity', 'workspace-claims', 'account-catalog',
+    'account-writer', 'account-authorization', 'account-identity', 'account-removal', 'identity-guard', 'health',
+    'health-store', 'fault-policy', 'observe', 'messages-observer', 'response-metadata',
+    'quota-availability', 'quota-cycles', 'quota-sample', 'delivery', 'credential-reader', 'retry-time',
+  ]) {
+    copyFileSync(new URL(`./${name}.mjs`, import.meta.url), join(project, 'pool', `${name}.mjs`));
+  }
+  writeFileSync(join(project, 'pool', 'workspace-verifier.mjs'), "export async function workspaceChoice(record, env, id) { return {account_id:id,plan_type:'team'} }");
   copyFileSync(scriptPath, join(project, 'local.sh'));
+  mkdirSync(join(project, 'catalogs'));
+  for (const name of ['models.json', 'codex_client_models.json']) {
+    copyFileSync(new URL(`../catalogs/${name}`, import.meta.url), join(project, 'catalogs', name));
+  }
   writeFileSync(join(project, '.build', 'cli-proxy-api-diagnostics'), stub, { mode: 0o700 });
   writeFileSync(join(project, '.build', 'diagnostics.sha256'), createHash('sha256').update(stub).digest('hex'));
   return { moduleCopy, cli: makeCli(moduleCopy, root) };
@@ -547,4 +557,58 @@ test('允许共用出口时 check-egress 标注共用方而不失败', async () 
     { id: 'alpha', ip: '192.0.2.9' },
     { id: 'beta', ip: '192.0.2.9', sharedWith: 'alpha' },
   ]);
+});
+
+test('verifyEgress=off 时不探测也不写观测记录', t => {
+  const { cli, root } = fixture(t, { slots: false });
+  provisionSlots(root, 2, { verifyEgress: 'off' });
+  const added = ok(cli('add', 'alpha'));
+  assert.equal(added, '');
+  assert.equal(lstatSync(join(root, 'egress-observed.json'), { throwIfNoEntry: false }), undefined);
+});
+
+test('出口观测配置拒绝未知模式和非 https 观测地址', t => {
+  const { cli, root } = fixture(t, { slots: false });
+  provisionSlots(root, 1, { verifyEgress: 'always' });
+  refused(cli('add', 'alpha'), /verifyEgress/);
+  provisionSlots(root, 1, { observer: 'http://127.0.0.1:9/ip' });
+  refused(cli('add', 'alpha'), /observer/);
+});
+
+test('出口探测解析纯文本与观测接口回传的指纹', () => {
+  assert.deepEqual(parseObservation('192.0.2.7\n'), { ip: '192.0.2.7' });
+  assert.deepEqual(parseObservation('{"ip":"192.0.2.8","user_agent":"curl/8.7.1","ja4":"t13d1516h2"}'), {
+    ip: '192.0.2.8', userAgent: 'curl/8.7.1', ja4: 't13d1516h2',
+  });
+  assert.deepEqual(parseObservation('{"ip":"192.0.2.9","ja4":"not a hash"}'), { ip: '192.0.2.9' });
+  assert.throws(() => parseObservation('  '), /空响应/);
+  assert.throws(() => parseObservation('{oops'), /JSON 无效/);
+});
+
+test('共用出口按观测结果标注，允许共用时只标记不拒绝', () => {
+  const observed = [{ id: 'alpha', ip: '192.0.2.1' }, { id: 'beta', ip: '192.0.2.1' }];
+  const { results, conflicts } = distinctExits(observed);
+  assert.deepEqual(results, [{ id: 'alpha', ip: '192.0.2.1' }, { id: 'beta', ip: '192.0.2.1', sharedWith: 'alpha' }]);
+  assert.equal(conflicts.length, 1);
+  assert.throws(() => requireDistinct(results), /共用出口 IP/);
+  assert.deepEqual(requireDistinct(results, { allowSharedIp: true }), results);
+});
+
+test('观测按本机代理端口取值并按序返回，重复端口只探测一次', async () => {
+  const calls = [];
+  const probe = async (proxy) => {
+    calls.push(proxy);
+    return { ip: proxy.endsWith('17901') ? '192.0.2.1' : '192.0.2.2' };
+  };
+  const accounts = [
+    { id: 'alpha', environment: { proxyPort: 17901 } },
+    { id: 'beta', environment: { proxyPort: 17902 } },
+    { id: 'gamma', environment: { proxyPort: 17901 } },
+  ];
+  assert.deepEqual(await observeEgresses(accounts, { probe }), [
+    { id: 'alpha', ip: '192.0.2.1', userAgent: undefined, ja4: undefined },
+    { id: 'beta', ip: '192.0.2.2', userAgent: undefined, ja4: undefined },
+    { id: 'gamma', ip: '192.0.2.1', userAgent: undefined, ja4: undefined },
+  ]);
+  assert.equal(calls.length, 2);
 });

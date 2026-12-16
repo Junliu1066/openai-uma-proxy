@@ -1,15 +1,20 @@
 // Keep raw quota percentages independent of the rounded/clamped admin display.
 export const rawQuotaPercent = Symbol('rawQuotaPercent');
+export function measuredPercent(window) {
+  if (!window) return null;
+  const value = Object.hasOwn(window, rawQuotaPercent) ? window[rawQuotaPercent] : window.usedPercent;
+  return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
+}
 export function quotaRows(account, owner, usage, start, at) {
   if (!/^[a-f0-9]{64}$/.test(owner ?? '') || !Number.isSafeInteger(start) || !Number.isSafeInteger(at) || at < start ||
       typeof usage?.planType !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(usage.planType)) return [];
   return ['primary', 'secondary'].flatMap(kind => {
     const w = usage[kind];
     if (!w) return [];
-    const percent = Object.hasOwn(w, rawQuotaPercent) ? w[rawQuotaPercent] : w.usedPercent;
+    const percent = measuredPercent(w);
     const reset = Date.parse(w.resetAt), seconds = w.windowSeconds;
     if (!Number.isSafeInteger(seconds) || seconds <= 0 || !Number.isFinite(reset) || reset <= at ||
-        reset - seconds * 1000 > start || !Number.isFinite(percent) || percent < 0 || percent > 100) return [];
+        reset - seconds * 1000 > start || percent === null) return [];
     return [{ account, owner, plan: usage.planType, kind, seconds, reset, start, at, percent }];
   });
 }
@@ -34,9 +39,19 @@ export function initializeQuota(db) {
 }
 export function insertQuota(db, rows) {
   const insert = db.prepare('INSERT OR IGNORE INTO quota_samples(account,owner,kind,at,start,plan,seconds,reset,percent) VALUES(?,?,?,?,?,?,?,?,?)');
+  const existing = db.prepare('SELECT start,plan,seconds,reset,percent FROM quota_samples WHERE account=? AND owner=? AND kind=? AND at=?');
+  const conflict = db.prepare('INSERT OR IGNORE INTO quota_identity_gaps(account,owner,start,end) VALUES(?,?,?,?)');
   db.exec('BEGIN IMMEDIATE');
   try {
-    for (const r of rows) insert.run(r.account,r.owner,r.kind,r.at,r.start,r.plan,r.seconds,r.reset,r.percent);
+    for (const r of rows) {
+      if (insert.run(r.account,r.owner,r.kind,r.at,r.start,r.plan,r.seconds,r.reset,r.percent).changes) continue;
+      const prior = existing.get(r.account,r.owner,r.kind,r.at);
+      if (!prior || Object.keys(prior).some(k => prior[k] !== r[k])) {
+        // Conflicting samples are not idempotent duplicates. A gap also prevents
+        // attributing the interval when a later sample becomes the endpoint.
+        conflict.run(r.account,r.owner,Math.min(prior?.start ?? r.start, r.start),r.at);
+      }
+    }
     db.exec('COMMIT');
   } catch (error) { db.exec('ROLLBACK'); throw error; }
 }

@@ -1,47 +1,29 @@
-import { publishVerifiedLogin, requireWorkspace, matches } from './workspace-identity.mjs';
+import { bridgeEnv, catalogRevision, defaultRoot, firstPort, lastPort, poolRoot, privateDirectory, projectDir, proxyFor, readAccounts, readEnvironment, requireAccount, validId } from './account-catalog.mjs';
+import { removeRegistration, replaceBackendKey } from './account-removal.mjs';
+import { createPrivateDirectory, publishCatalog, withCatalogLock, withWriteLock } from './account-writer.mjs';
+import { requireWorkspace } from './workspace-claims.mjs';
 import { automatic, reserveExits, repointExit, settings as exitSettings, ExitError } from './auto-egress.mjs';
 import { autoBindExits } from './exit-ip.mjs';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isIPv4 } from 'node:net';
 import { promisify } from 'node:util';
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
-  readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
+  closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync,
+  readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const projectDir = fileURLToPath(new URL('../', import.meta.url));
-const defaultRoot = join(projectDir, '.pool-state');
 const localScript = join(projectDir, 'local.sh');
-export const bridgeEnv = () => ({ ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` });
-const firstPort = 18400;
-const lastPort = 19499;
-const catalog = 'accounts.json';
 const usage = '用法：node pool/accounts.mjs [--root PATH] list | slots | add ID... | enable ID... | disable ID... | remove ID | login ID | serve ID | bind ID PROXY_PORT LOCALE TIMEZONE | sync-egress | check-egress | verify-egress [ID...] | auto-ip [--dry-run] [ID...]';
 const exec = promisify(execFile);
-export const proxyFor = (environment) => `http://127.0.0.1:${environment.proxyPort}`;
 
 // The observer reports the public address the exit actually reaches the internet from.
 // It only ever echoes what a request looks like from outside; it never rewrites upstream bytes.
 const defaultObserver = 'https://api.ipify.org';
 const observedCatalog = 'egress-observed.json';
 const verifyModes = ['off', 'warn', 'enforce'];
-
-function readEnvironment(value) {
-  if (!value || Object.keys(value).length !== 3 ||
-      !Number.isInteger(value.proxyPort) || value.proxyPort < 1 || value.proxyPort > 65535 ||
-      typeof value.locale !== 'string' || !/^[a-z]{2,3}_[A-Z]{2}\.UTF-8(?![\s\S])/.test(value.locale) ||
-      typeof value.timezone !== 'string' || value.timezone.length > 100 ||
-      !/^(?:UTC|[A-Za-z_]+(?:\/[A-Za-z0-9_+\-]+)+)(?![\s\S])/.test(value.timezone)) {
-    throw new Error('环境配置无效：需要本机代理端口、UTF-8 语言区域和 IANA 时区。');
-  }
-  try { new Intl.DateTimeFormat('en', { timeZone: value.timezone }); }
-  catch { throw new Error('环境配置的时区无效。'); }
-  return { proxyPort: value.proxyPort, locale: value.locale, timezone: value.timezone };
-}
 
 // Provisioned exits live beside the catalog so a new account inherits one before it is used.
 export function readSlots(root = defaultRoot) {
@@ -188,154 +170,6 @@ export async function checkEgress(accounts, probe = probeIp, { allowSharedIp = f
   }
   return results;
 }
-export const validId = (id) => typeof id === 'string' && id.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/.test(id);
-
-// Resolve the containing directory without following a pool-root symlink.
-function poolRoot(root) {
-  const absolute = resolve(root);
-  let parent;
-  try {
-    parent = realpathSync(dirname(absolute));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    parent = poolRoot(dirname(absolute));
-  }
-  const canonical = join(parent, basename(absolute));
-  const legacy = join(realpathSync(projectDir), '.state');
-  if (canonical === legacy || canonical.startsWith(`${legacy}${sep}`)) {
-    throw new Error('账号池不能使用单账号状态目录。');
-  }
-  return canonical;
-}
-
-function privateDirectory(path) {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat) return false;
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) {
-    throw new Error(`目录须由当前用户拥有、权限为 700，且不能是符号链接：${path}`);
-  }
-  return true;
-}
-
-function createPrivateDirectory(path) {
-  try {
-    mkdirSync(path, { mode: 0o700 });
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-  }
-  if (!privateDirectory(path)) throw new Error(`私有目录不存在：${path}`);
-}
-
-export function readAccounts(root = defaultRoot) {
-  const directory = poolRoot(root);
-  if (!privateDirectory(directory)) return [];
-
-  let fd;
-  try {
-    fd = openSync(join(directory, catalog), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  }
-  let rows;
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o600) {
-      throw new Error('账号清单须为当前用户拥有、权限为 600 的普通文件。');
-    }
-    try {
-      rows = JSON.parse(readFileSync(fd, 'utf8'));
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      // Do not print parser excerpts: a malformed file may contain secrets.
-      throw new Error('账号清单不是有效的 JSON。');
-    }
-  } finally {
-    closeSync(fd);
-  }
-
-  const ids = new Set();
-  const ports = new Set();
-  const proxyPorts = new Set();
-  if (!Array.isArray(rows)) throw new Error('账号清单须为数组。');
-  return rows.map((row) => {
-    const hasEnvironment = row && Object.hasOwn(row, 'environment');
-    if (!row || typeof row !== 'object' || Object.keys(row).length !== (hasEnvironment ? 4 : 3) ||
-        !validId(row.id) || ids.has(row.id) || !Number.isInteger(row.port) ||
-        row.port < firstPort || row.port > lastPort || ports.has(row.port) ||
-        typeof row.enabled !== 'boolean') {
-      throw new Error('账号清单包含非法记录或重复的 ID/端口。');
-    }
-    ids.add(row.id);
-    ports.add(row.port);
-    const account = { id: row.id, port: row.port, enabled: row.enabled };
-    if (hasEnvironment) {
-      account.environment = readEnvironment(row.environment);
-      const { proxyPort } = account.environment;
-      if (proxyPorts.has(proxyPort)) throw new Error('账号清单包含重复的代理端口。');
-      proxyPorts.add(proxyPort);
-    }
-    return account;
-  });
-}
-
-async function withCatalogLock(root, operation) {
-  createPrivateDirectory(root);
-  const lock = join(root, '.accounts.lock');
-  const deadline = performance.now() + 3000;
-  for (;;) {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      break;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      // Do not steal a lock from a slow or suspended writer.
-      if (performance.now() >= deadline) {
-        throw new Error('账号清单正被锁定；请稍后重试。只有确认没有写入进程后才可手动清除残留的 .accounts.lock。');
-      }
-      await delay(25);
-    }
-  }
-  try {
-    return await operation();
-  } finally {
-    rmdirSync(lock);
-  }
-}
-
-// A change may return null to abandon the write without publishing, which lets a caller
-// re-plan against fresh state instead of overwriting a concurrent registration.
-async function withWriteLock(root, change) {
-  return withCatalogLock(root, () => {
-    const next = change(readAccounts(root));
-    if (next === null) return null;
-    publishCatalog(root, next);
-    return catalogRevision(root);
-  });
-}
-
-function publishCatalog(root, rows) {
-  const temporary = join(root, `.accounts-${randomUUID()}.tmp`);
-  const fd = openSync(temporary, 'wx', 0o600);
-  try {
-    try {
-      writeFileSync(fd, `${JSON.stringify(rows, null, 2)}\n`);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    // Same-directory rename keeps each reader on either the old or new inode.
-    renameSync(temporary, join(root, catalog));
-  } catch (failure) {
-    try {
-      unlinkSync(temporary);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    throw failure;
-  }
-}
-
 // The observation file sits beside the catalog: the catalog stays a strict
 // id/port/enabled/environment record, and observations are additive history.
 export function readObservations(root = defaultRoot) {
@@ -387,13 +221,6 @@ function observationRecords(observed, observer, at) {
     ...(row.ja4 ? { ja4: row.ja4 } : {}),
     ...(row.sharedWith ? { sharedWith: row.sharedWith } : {}),
   }]));
-}
-
-function requireAccount(rows, id) {
-  if (!validId(id)) throw new Error('ID 须是 1–64 字符的小写 slug：字母和数字之间可用单个连字符。');
-  const account = rows.find((row) => row.id === id);
-  if (!account) throw new Error(`未登记账号：${id}`);
-  return account;
 }
 
 function addAccounts(rows, ids) {
@@ -526,116 +353,6 @@ async function runBridge(root, id, command) {
     process.off('SIGINT', onInterrupt);
     process.off('SIGTERM', onTerminate);
   }
-}
-// Each catalog write replaces the file. Check its identity under the same write lock
-// before disabling, and again after waiting for a resident process to exit.
-export function catalogRevision(root) {
-  const stat = lstatSync(join(root, catalog), { bigint: true, throwIfNoEntry: false });
-  return stat ? `${stat.ino}-${stat.ctimeNs}` : '';
-}
-
-function requireRevision(root, expected) {
-  if (catalogRevision(root) !== expected) {
-    throw Object.assign(new Error('账号清单已变化，请重新确认。'), { code: 'catalog_changed' });
-  }
-}
-
-export function disableForRemoval(root, id, expected) {
-  root = poolRoot(root);
-  return withWriteLock(root, rows => {
-    requireRevision(root, expected);
-    requireAccount(rows, id).enabled = false;
-    return rows;
-  });
-}
-
-// Only touch the credential files recognized by local.sh. Keep logs and private HOME.
-// Replace the backend secret too, so a reused alias cannot revive a derived legacy key.
-function credentialFiles(dir) {
-  const auth = join(dir, 'auth');
-  if (!privateDirectory(auth)) throw new Error('账号授权目录缺失。');
-  const files = [], directories = [];
-  const unknown = () => Object.assign(new Error('授权目录含未知文件，已停止删除。'), { code: 'unknown_auth_file' });
-  for (const name of readdirSync(auth)) {
-    const path = join(auth, name);
-    const stat = lstatSync(path);
-    if (name === 'logs' && stat.isDirectory()) continue;
-    // FileRefreshJournal stores one private directory per grant, sometimes with a receipt.
-    if (name === '.codex-refresh' && privateDirectory(path)) {
-      for (const key of readdirSync(path)) {
-        const claim = join(path, key);
-        if (!/^[a-f0-9]{64}$/.test(key) || !privateDirectory(claim)) throw unknown();
-        for (const entry of readdirSync(claim)) {
-          const receipt = join(claim, entry);
-          const info = lstatSync(receipt);
-          if (!/^(receipt|[.]receipt-[0-9]+)$/.test(entry) || !info.isFile() || info.uid !== process.getuid()) throw unknown();
-          files.push(receipt);
-        }
-        directories.push(claim);
-      }
-      directories.push(path);
-      continue;
-    }
-    if (!/\.json(?:\.lock)?$/.test(name) || !stat.isFile() || stat.uid !== process.getuid()) {
-      throw unknown();
-    }
-    files.push(path);
-  }
-  return { files, directories };
-}
-
-function replaceBackendKey(dir) {
-  const temp = join(dir, '.key-' + randomUUID());
-  writeFileSync(temp, randomBytes(32).toString('hex') + '\n', { flag: 'wx', mode: 0o600 });
-  try { renameSync(temp, join(dir, 'client.key')); }
-  catch (error) { unlinkSync(temp); throw error; }
-}
-
-// The legacy CLI only unregisters. Permanent deletion requires explicit console confirmation.
-export function deleteLocalAccount(root, id, detachGroup, expected = catalogRevision(root)) {
-  if (typeof detachGroup !== 'function') throw new Error('缺少分组清理操作。');
-  return removeRegistration(poolRoot(root), id, { purge: true, detachGroup, expected });
-}
-
-async function removeRegistration(root, id, { purge = false, detachGroup, expected } = {}) {
-  await withWriteLock(root, rows => {
-    if (purge) requireRevision(root, expected);
-    if (requireAccount(rows, id).enabled) throw new Error('请先停用账号。');
-    const parent = join(root, 'accounts');
-    const dir = join(parent, id);
-    const present = privateDirectory(parent) && privateDirectory(dir);
-    const lock = join(dir, 'lock');
-    if (present && lstatSync(lock, { throwIfNoEntry: false })) throw new Error('账号实例或授权仍在运行。');
-    const keys = join(root, 'admin-keys');
-    const hasKeys = privateDirectory(keys);
-    // Claim the same lock as local.sh before touching files. Never remove another owner's lock.
-    if (purge && present) mkdirSync(lock, { mode: 0o700 });
-    try {
-      const credentials = purge && present ? credentialFiles(dir) : null;
-      if (purge) detachGroup();
-      const launchKeys = join(root, 'codex-launch-keys');
-      if (privateDirectory(launchKeys)) {
-        try { unlinkSync(join(launchKeys, id)); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-      }
-      if (hasKeys) {
-        try { unlinkSync(join(keys, id)); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-      }
-      if (purge && present) {
-        for (const file of ['quality-result.json','quality-status.json']) {
-          try { unlinkSync(join(dir,file)); } catch (e) { if(e.code !== 'ENOENT') throw e; }
-        }
-        rmSync(join(dir, 'oauth-chrome'), {recursive:true, force:true});
-        replaceBackendKey(dir);
-        for (const file of credentials.files) unlinkSync(file);
-        for (const directory of credentials.directories) rmdirSync(directory);
-      }
-    } finally {
-      if (purge && present) rmdirSync(lock);
-    }
-    return rows.filter(row => row.id !== id);
-  });
 }
 
 // 槽位表的节点标签必须跟随实际监听，否则之后按槽位分配会把账号又撞到同一个出口。
@@ -882,6 +599,8 @@ async function main(args) {
     await withWriteLock(root, (rows) => {
       const selected = ids.map((id) => requireAccount(rows, id));
       if (command === 'enable') {
+        const expected = process.env.UMA_EXPECTED_CATALOG_REVISION;
+        if (expected && catalogRevision(root) !== expected) throw new Error('授权期间账号清单已变化，未自动启用。');
         for (const account of selected) {
           if (lstatSync(join(root, 'accounts', account.id, 'lock', 'reauthorize'), { throwIfNoEntry: false })) {
             throw new Error('账号正在重新授权，请等授权结束后再启用。');
@@ -1040,216 +759,7 @@ function principal(record) {
   } catch { return ''; }
 }
 
-export class ReauthorizationError extends Error {}
-
-function authorizationRecord(dir) {
-  const auth = join(dir, 'auth');
-  if (!privateDirectory(auth)) throw new ReauthorizationError('授权目录不可用。');
-  const files = readdirSync(auth).filter(name => name.endsWith('.json'));
-  if (files.length !== 1) throw new ReauthorizationError('需要唯一的授权记录。');
-  const path = join(auth, files[0]);
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o7777n) !== 0o600n ||
-        stat.nlink !== 1n || stat.size > 1024n * 1024n) throw new ReauthorizationError('授权文件不安全。');
-    const raw = readFileSync(fd, 'utf8');
-    const record = JSON.parse(raw);
-    let claims;
-    try {
-      const parts = record.access_token.split('.');
-      if (parts.length === 3 && parts.every(part => /^[\w-]+$/.test(part))) {
-        claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
-      }
-    } catch { /* Reject opaque or malformed credentials below. */ }
-    if (record.type !== 'codex' || typeof claims?.sub !== 'string' || !/^[!-~]+$/.test(claims.sub) ||
-        typeof record.account_id !== 'string' || !/^[\w-]{1,128}$/.test(record.account_id) ||
-        typeof record.refresh_token !== 'string' || !/^[!-~]+$/.test(record.refresh_token)) {
-      throw new ReauthorizationError('无法可靠核对用户身份或工作区。');
-    }
-    return { path, raw, record, claims, version: stat.ino + '-' + stat.ctimeNs };
-  } finally { closeSync(fd); }
-}
-
-// Use the selected workspace and the lifetime of the private authorization
-// directory. Token refresh replaces the credential file within that directory.
-export function routingIdentity(root, id) {
-  return accountIdentity(root, id)?.owner ?? null;
-}
-
-export function teamIdentity(root, id) {
-  const identity = accountIdentity(root, id);
-  return identity?.team ? identity : null;
-}
-
-function accountIdentity(root, id) {
-  if (!validId(id)) return null;
-  try {
-    root = poolRoot(root);
-    const base = join(root, 'accounts'), dir = join(base, id), authDir = join(dir, 'auth');
-    if (![root, base, dir, authDir].every(privateDirectory)) return null;
-    const stamp = () => {
-      const { dev, ino, birthtimeNs } = lstatSync(authDir, { bigint: true });
-      return [dev, ino, birthtimeNs].join(':');
-    };
-    const generation = stamp();
-    const { claims, record } = authorizationRecord(dir);
-    const auth = claims['https://api.openai.com/auth'];
-    const user = auth?.chatgpt_user_id;
-    const { plan } = requireWorkspace(record, dir);
-    const workspace = record.account_id;
-    if (typeof user !== 'string' || !/^[\w-]{1,128}$/.test(user) ||
-        generation !== stamp()) return null;
-    const owner = createHash('sha256').update(JSON.stringify([id, generation, claims.sub, user, workspace])).digest('hex');
-    const team = ['team', 'business'].includes(plan);
-    return { owner, team };
-  } catch { return null; }
-}
-
-// Only pass the target identity to the independent desktop login. The proxy's
-// tokens stay in the pool, including when a different workspace was selected.
-export function desktopIdentity(root, id) {
-  const row = requireAccount(readAccounts(root), id);
-  const base = join(root, 'accounts'), dir = join(base, id);
-  if (!row.environment || !privateDirectory(base) || !privateDirectory(dir)) throw new Error('账号绑定不可用。');
-  const { record, claims } = authorizationRecord(dir);
-  const auth = claims['https://api.openai.com/auth'];
-  requireWorkspace(record, dir);
-  const userId = auth?.chatgpt_user_id, workspaceId = record.account_id;
-  if (typeof userId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(userId) ||
-      (record.proxy_url && record.proxy_url !== proxyFor(row.environment))) {
-    throw new Error('无法核对目标用户、工作区或出口。');
-  }
-  return { userId, subject: claims.sub, workspaceId, port: row.environment.proxyPort };
-}
-
-// Hold the normal instance lock across OAuth. Only take the catalog lock for
-// short local operations so other accounts can be managed during browser login.
-export async function beginReauthorization(root, id, target) {
-  root = poolRoot(root);
-  return withCatalogLock(root, () => {
-    const row = requireAccount(readAccounts(root), id);
-    if (row.enabled || !row.environment) throw new ReauthorizationError('请先停用账号、停止实例，并保留绑定出口。');
-    const base = join(root, 'accounts'), dir = join(base, id);
-    if (!privateDirectory(base) || !privateDirectory(dir)) throw new ReauthorizationError('账号目录不可用。');
-    const lock = join(dir, 'lock'), stage = join(lock, 'reauthorize');
-    try { mkdirSync(lock, { mode: 0o700 }); }
-    catch { throw new ReauthorizationError('无法锁定账号。请先在原处停止实例或等待其他授权结束。'); }
-    const owner = lstatSync(lock, { bigint: true });
-    function checkLock() {
-      const current = lstatSync(lock, { bigint: true });
-      if (current.dev !== owner.dev || current.ino !== owner.ino || !privateDirectory(lock)) {
-        throw new ReauthorizationError('账号锁已变化。');
-      }
-    }
-    function release() {
-      checkLock();
-      rmSync(stage, { recursive: true, force: true });
-      rmdirSync(lock);
-    }
-    try {
-      const original = authorizationRecord(dir);
-      for (const path of [stage, join(stage, 'auth'), join(stage, 'home')]) mkdirSync(path, { mode: 0o700 });
-      let committed = false;
-      return {
-        proxyPort: row.environment.proxyPort,
-        get committed() { return committed; },
-        release,
-        async replace(verifyWorkspace, canceled) {
-          checkLock();
-          if (!privateDirectory(stage)) throw new ReauthorizationError('临时授权目录不可用。');
-          const next = authorizationRecord(stage);
-          const old = original.record, fresh = next.record;
-          const identity = claims => claims['https://api.openai.com/auth'];
-          const oldUser = identity(original.claims)?.chatgpt_user_id;
-          if (original.claims.sub !== next.claims.sub || original.claims.iss !== next.claims.iss ||
-              (oldUser && oldUser !== identity(next.claims)?.chatgpt_user_id)) {
-            throw new ReauthorizationError('登录用户与原账号不一致，请使用原账号重新授权。');
-          }
-          const expected = target?.id ?? old.account_id;
-          if (fresh.account_id !== expected || !matches(fresh, expected, target?.plan ?? old.plan_type)) {
-            throw new ReauthorizationError('工作区与目标不一致，请选择目标工作区重新授权。');
-          }
-          if (fresh.access_token === old.access_token || fresh.refresh_token === old.refresh_token ||
-              !Number.isFinite(next.claims.exp) || next.claims.exp * 1000 <= Date.now() ||
-              (fresh.proxy_url && fresh.proxy_url !== proxyFor(row.environment))) {
-            throw new ReauthorizationError('未取得可用的新授权，或出口与原绑定不符。');
-          }
-          // The fresh token comes from our OAuth child. Confirm its access via
-          // the bound exit before trusting its identity claims for replacement.
-          const verified = await verifyWorkspace(fresh, row.environment, expected);
-          if (verified?.account_id !== expected || !verified.plan_type) {
-            throw new ReauthorizationError('官方工作区核对失败。');
-          }
-          await withCatalogLock(root, () => {
-            checkLock();
-            const current = requireAccount(readAccounts(root), id);
-            const saved = authorizationRecord(dir);
-            if (JSON.stringify(current) !== JSON.stringify(row) || saved.path !== original.path ||
-                saved.version !== original.version || saved.raw !== original.raw) {
-              throw new ReauthorizationError('账号、出口或原授权已变化，请刷新后重试。');
-            }
-            if (canceled()) throw new ReauthorizationError('已取消重新授权。');
-            const replacement = join(stage, 'verified.tmp');
-            const updated = { ...fresh, ...verified };
-            requireWorkspace(updated);
-            if (!target && !old.uma_workspace_selected) delete updated.uma_workspace_selected;
-            writeFileSync(replacement, JSON.stringify(updated) + '\n', { mode: 0o600, flag: 'wx' });
-            publishVerifiedLogin(dir, replacement, original.path, true);
-            committed = true;
-          });
-        },
-      };
-    } catch (error) {
-      release();
-      throw error;
-    }
-  });
-}
-
-export async function existingWorkspace(root, id, select, preview) {
-  root = poolRoot(root);
-  function locate() {
-    const row = requireAccount(readAccounts(root),id);
-    if (!preview && row.enabled) throw new ExitError('请先停用账号，再切换工作区。');
-    const base = join(root,'accounts'), dir = join(base,id), auth = join(dir,'auth');
-    if (!privateDirectory(base) || !privateDirectory(dir) || !privateDirectory(auth)) throw new ExitError('账号授权目录不可用。');
-    const names = readdirSync(auth).filter(n=>n.endsWith('.json'));
-    if (names.length!==1) throw new ExitError('需要唯一的本地授权记录。');
-    const path = join(auth,names[0]), lock = join(dir,'lock');
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.uid!==process.getuid() || (stat.mode & 0o077)) throw new ExitError('授权文件权限异常。');
-    return { row, path, lock, dir };
-  }
-  if (preview) {
-    const capture = () => {
-      const { row, path } = locate();
-      return { path, environment: row.environment, source: readFileSync(path,'utf8') };
-    };
-    const before = await withCatalogLock(root, capture);
-    const result = await select(JSON.parse(before.source), before.environment);
-    const after = await withCatalogLock(root, capture);
-    if (before.path !== after.path || before.source !== after.source ||
-        JSON.stringify(before.environment) !== JSON.stringify(after.environment)) {
-      throw new ExitError('账号授权或出口已变化，请重新查询。');
-    }
-    return result;
-  }
-  return withCatalogLock(root, async () => {
-    const { row, path, lock, dir } = locate();
-    try { mkdirSync(lock,{mode:0o700}); }
-    catch { throw new ExitError('账号实例仍在运行或目录不可写，请稍后重试。'); }
-    try {
-      const before = readFileSync(path,'utf8'), record = JSON.parse(before);
-      const result = await select(record,row.environment);
-      requireWorkspace({ ...record, ...result }, dir);
-      if (readFileSync(path,'utf8')!==before) throw new ExitError('凭据已变化，请重新选择。');
-      const tmp = join(dir,'auth','.workspace-'+randomUUID());
-      try {
-        writeFileSync(tmp,JSON.stringify({...record,...result})+'\n',{flag:'wx',mode:0o600});
-        renameSync(tmp,path);
-      } finally { rmSync(tmp,{force:true}); }
-      return {status:'switched',plan:result.plan_type};
-    } finally { rmdirSync(lock); }
-  });
-}
+export { readAccounts, catalogRevision, validId, proxyFor, bridgeEnv } from './account-catalog.mjs';
+export { assertRemovable, disableForRemoval, deleteLocalAccount } from './account-removal.mjs';
+export { ReauthorizationError, routingIdentity, teamIdentity, desktopIdentity } from './account-identity.mjs';
+export { beginReauthorization, existingWorkspace } from './account-authorization.mjs';

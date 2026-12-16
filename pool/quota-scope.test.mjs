@@ -8,6 +8,32 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { createHealth } from './health.mjs';
 import { gateway } from './gateway.mjs';
+import { quotaAvailability } from './quota-availability.mjs';
+
+test('fresh quota resolves persisted weekly reset jitter after the five-hour hold expires', t => {
+  const root = stateRoot();
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const now = Date.now(), week = now + 4 * 86400000;
+  const period = (slot, seconds, reset) => ({slot, seconds, reset, plan:'team'});
+  writeState(root, 'routing-quota', 'availability.json', [{account:'alpha', owner:ownerA,
+    started:now-61000, at:now-60000, blocked:true, required:['primary','secondary'],
+    periods:[period('primary',18000,now-30000), period('secondary',604800,week),
+      period('secondary',604800,week+2000)]}]);
+  const store = quotaAvailability(root);
+  // The upstream idle window starts 50ms into a 100ms request.
+  const reading = {planType:'team', primary:{windowSeconds:18000, usedPercent:0, resetAt:new Date(now+18000050).toISOString()},
+    secondary:{windowSeconds:604800, usedPercent:47, resetAt:new Date(week).toISOString()}};
+  const record = value => store.record('alpha',ownerA,value,now,now+100);
+  assert.equal(store.record('alpha',ownerA,reading,now-60000,now+100),false);
+  assert.equal(store.record('alpha',ownerA,reading,now-30001,now+100),false);
+  assert.equal(record({...reading,primary:{...reading.primary,resetAt:new Date(now+18000101).toISOString()}}),false);
+  assert.equal(record({...reading,secondary:null}),false);
+  assert.equal(record({...reading,planType:'other'}),false);
+  assert.equal(record({...reading,secondary:{...reading.secondary,resetAt:new Date(week-1000).toISOString()}}),false);
+  assert.equal(store.snapshot().get('alpha').get(ownerA),true);
+  assert.equal(record(reading),true);
+  assert.equal(store.snapshot().get('alpha').get(ownerA),false);
+});
 
 const keyA = 'a'.repeat(64);
 const keyB = 'b'.repeat(64);
@@ -39,6 +65,30 @@ function quotaFault({ id, owner, until }) {
 function quotaReading({ account, owner, blocked, blockedStopped }) {
   return { account, owner, started: blockedStopped, at: Date.now() - 30_000, blocked,
     required: blocked ? ['primary', 'secondary'] : [] };
+}
+
+for (const [delay, used, shared] of [[1458,0,false],[1708,17,false],[2001,0,false],[1000,17,true]]) {
+  test(`旧短窗耗尽后双窗重新起算，偏差 ${delay}ms，共享=${shared}`, t => {
+    const root = stateRoot();
+    t.after(() => rmSync(root, {recursive:true,force:true}));
+    const now = Date.now(), end = now - 12000000, start = now - (used ? 8762000 : 500);
+    const fault = {...quotaFault({id:'alpha',owner:ownerA,until:end+delay}), since:end-600000, shared};
+    writeState(root,'routing-health','faults.json',[fault]);
+    writeState(root,'routing-quota','availability.json',[{account:'alpha',owner:ownerA,blocked:true,
+      started:end-60000,at:end-59000,exhaustedReset:end,required:['primary','secondary'],periods:[
+        {slot:'primary',plan:'team',seconds:18000,reset:end},
+        {slot:'secondary',plan:'team',seconds:604800,reset:now+300000000}]}]);
+    const q=quotaAvailability(root), w=(seconds,usedPercent)=>({windowSeconds:seconds,usedPercent,resetAt:new Date(start+seconds*1000).toISOString()});
+    const data={planType:'team',limitReached:false,primary:w(18000,used),secondary:w(604800,used?3:0)};
+    const publish=value=>q.record('alpha',ownerA,value,now,now+100);
+    assert.equal(publish({...data,secondary:null}),false);
+    assert.equal(publish({...data,planType:'plus'}),false);
+    assert.equal(publish({...data,secondary:{...data.secondary,resetAt:new Date(start+604799000).toISOString()}}),false);
+    assert.equal(q.snapshot().get('alpha').get(ownerA),true);
+    assert.equal(publish(data),true);
+    assert.equal(q.view().samples.get('alpha').get(ownerA).value.primary.usedPercent,used);
+    assert.equal(createHealth({root,identity:()=>ownerA}).snapshot().length,shared || delay>2000 ? 1 : 0);
+  });
 }
 
 async function backend(handler) {

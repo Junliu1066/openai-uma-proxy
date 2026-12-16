@@ -6,9 +6,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { createHealth } from './health.mjs';
-import { clientKey, gateway } from './gateway.mjs';
-import { quotaAvailability } from './quota-availability.mjs';
-import { rawQuotaPercent } from './quota-cycles.mjs';
+import { gateway } from './gateway.mjs';
 
 const keyA = 'a'.repeat(64);
 const keyB = 'b'.repeat(64);
@@ -53,7 +51,7 @@ async function fixture(t, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'uma-rate-limit-'));
   const identity = id => id === 'alpha' ? ownerA : ownerB;
   // The health store stays in memory so the assertions do not depend on a state dir.
-  const health = createHealth({ identity, now: gatewayOptions.now });
+  const health = createHealth({ identity });
   const proxy = gateway({ root, accounts: () => rows, backendKey: id => id === 'alpha' ? keyA : keyB,
     identity, health, poolAuthorize: key => key === 'pool',
     allowFailover: () => false, observeUsage: true,
@@ -69,14 +67,14 @@ async function fixture(t, options = {}) {
     })));
   });
   const url = `http://127.0.0.1:${proxy.address().port}/v1/responses`;
-  const send = (options = {}) => fetch(options.chat ? url.replace('/responses', '/chat/completions') : url, {
+  const send = (options = {}) => fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer pool', ...options.headers },
-    body: options.body ?? requestBody,
+    body: requestBody,
     signal: options.signal ?? AbortSignal.timeout(4000),
   });
   const faults = () => health.snapshot().filter(fault => fault.id === 'alpha');
-  return { calls, faults, records, results, send, quota: quotaAvailability(root) };
+  return { calls, faults, records, results, send };
 }
 
 const limited = (headers) => (res => {
@@ -86,146 +84,6 @@ const limited = (headers) => (res => {
 const ok = (res => {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.end(completed);
-});
-
-const clockStart = Date.parse('2026-12-09T09:48:54Z');
-const quotaBody = JSON.stringify({ error: { type: 'usage_limit_reached', resets_in_seconds: 6880 } });
-const chat = { chat: true, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'fixture' }] }) };
-const fixedHeaders = { authorization: `Bearer ${clientKey('alpha', keyA)}` };
-
-for (const [label, headers] of [['body only', {}], ['body later than header', { 'retry-after': '5' }], ['header later than body', { 'retry-after': '7000' }]]) {
-  test(`Chat quota rejection preserves the body and the longest reset: ${label}`, async t => {
-    const f = await fixture(t, { now: () => clockStart, reply(res) {
-      res.writeHead(429, { 'content-type': 'application/json', ...headers }).end(quotaBody);
-    } });
-    const response = await f.send(chat);
-    assert.equal(response.status, 429);
-    assert.equal(await response.text(), quotaBody);
-    assert.equal(response.headers.get('retry-after'), String(Math.max(6880, Number(headers['retry-after']) || 0)));
-    assert.deepEqual(f.calls.map(c => c.id), ['alpha']);
-  });
-}
-
-const futureReset = new Date(clockStart + 6880000);
-for (const [label, resetAt, seconds] of [
-  ['GMT', futureReset.toUTCString(), '6880'],
-  ['unspecified timezone', futureReset.toISOString().slice(0, -1), null],
-]) {
-  test(`fixed Chat handles an absolute quota reset: ${label}`, async t => {
-    const body = JSON.stringify({ error: { type: 'usage_limit_reached', reset_at: resetAt } });
-    const f = await fixture(t, { now: () => clockStart, reply(res) {
-      res.writeHead(429, { 'content-type': 'application/json' }).end(body);
-    } });
-    for (let i = 0; i < 2; i++) {
-      const response = await f.send({ ...chat, headers: fixedHeaders });
-      assert.equal(response.status, 429);
-      assert.equal(response.headers.get('retry-after'), seconds);
-      if (!i) assert.equal(await response.text(), body);
-      else await response.text();
-    }
-    assert.deepEqual(f.calls.map(c => c.id), ['alpha']);
-  });
-}
-
-test('a millisecond-only quota hint reaches fixed Chat clients as whole seconds', async t => {
-  const body = '{"error":{"type":"insufficient_quota"}}';
-  const f = await fixture(t, { now: () => clockStart, reply(res) {
-    res.writeHead(429, { 'content-type': 'application/json', 'retry-after-ms': '12501' }).end(body);
-  } });
-  const response = await f.send({ ...chat, headers: fixedHeaders });
-  assert.equal(response.status, 429);
-  assert.equal(await response.text(), body);
-  assert.equal(response.headers.get('retry-after'), '13');
-  assert.deepEqual(f.calls.map(c => c.id), ['alpha']);
-});
-
-const windowAt = (usedPercent, time) => ({ usedPercent, resetAt: new Date(time).toISOString() });
-function recordQuota(f, id, owner, at, primary, secondary) {
-  f.quota.record(id, owner, { primary, secondary, limitReached: primary.usedPercent === 100 || secondary.usedPercent === 100 }, at, at);
-}
-
-test('fixed account stays blocked after its latest exhausted window until an official refresh', async t => {
-  let clock = clockStart;
-  const f = await fixture(t, { persistBindings: true, now: () => clock, reply: ok });
-  recordQuota(f, 'alpha', ownerA, clock, windowAt(100, clock + 60001), windowAt(100, clock + 3600100));
-  let response = await f.send({ ...chat, headers: fixedHeaders });
-  assert.equal(response.status, 429);
-  assert.equal(response.headers.get('retry-after'), '3601');
-  await response.text();
-  clock += 3700000;
-  response = await f.send({ ...chat, headers: fixedHeaders });
-  assert.equal(response.status, 429);
-  assert.equal(response.headers.get('retry-after'), null);
-  await response.text();
-  assert.deepEqual(f.calls, []);
-  recordQuota(f, 'alpha', ownerA, clock, windowAt(1, clock + 18000000), windowAt(20, clock + 604800000));
-  response = await f.send({ headers: fixedHeaders });
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), completed);
-  assert.deepEqual(f.calls.map(c => c.id), ['alpha']);
-});
-
-test('two full pool accounts report the first known opportunity without dispatching', async t => {
-  const f = await fixture(t, { persistBindings: true, now: () => clockStart, reply: ok });
-  recordQuota(f, 'alpha', ownerA, clockStart, windowAt(100, clockStart + 60000), windowAt(100, clockStart + 90000));
-  recordQuota(f, betaId, ownerB, clockStart, windowAt(100, clockStart + 120000), windowAt(0, clockStart + 604800000));
-  const response = await f.send(chat);
-  assert.equal(response.status, 429);
-  assert.equal((await response.json()).error.code, 'quota_exhausted');
-  assert.equal(response.headers.get('retry-after'), '90');
-  assert.deepEqual(f.calls, []);
-});
-
-test('limitReached without a full window does not advertise an unrelated reset', async t => {
-  const f = await fixture(t, { persistBindings: true, now: () => clockStart, reply: ok });
-  f.quota.record('alpha', ownerA, { limitReached: true, primary: windowAt(98, clockStart + 18000000) }, clockStart, clockStart);
-  const response = await f.send({ ...chat, headers: fixedHeaders });
-  assert.equal(response.status, 429);
-  assert.equal(response.headers.get('retry-after'), null);
-  await response.text();
-  assert.deepEqual(f.calls, []);
-});
-
-for (const [label, first, second] of [
-  ['rounded display', { ...windowAt(100, clockStart + 60000), [rawQuotaPercent]: 99.9 }, undefined],
-  ['unknown reset in one full window', windowAt(100, clockStart + 60000), { usedPercent: 100 }],
-]) {
-  test(`a held account with ${label} cannot promise a retry deadline`, async t => {
-    const f = await fixture(t, { persistBindings: true, now: () => clockStart, reply: ok });
-    f.quota.record('alpha', ownerA, { limitReached: true, primary: first, secondary: second }, clockStart, clockStart);
-    const response = await f.send({ ...chat, headers: fixedHeaders });
-    assert.equal(response.status, 429);
-    assert.equal(response.headers.get('retry-after'), null);
-    await response.text();
-    assert.deepEqual(f.calls, []);
-  });
-}
-
-test('a later partial reading must not shorten a previously full second window', async t => {
-  let clock = clockStart;
-  const f = await fixture(t, { persistBindings: true, now: () => clock, reply: ok });
-  recordQuota(f, 'alpha', ownerA, clock, windowAt(100, clock + 60000), windowAt(100, clock + 3600000));
-  clock += 1000;
-  recordQuota(f, 'alpha', ownerA, clock, windowAt(100, clock + 59000), { usedPercent: null });
-  const response = await f.send({ ...chat, headers: fixedHeaders });
-  assert.equal(response.status, 429);
-  assert.equal(response.headers.get('retry-after'), null);
-  await response.text();
-  assert.deepEqual(f.calls, []);
-});
-
-test('a bound Responses continuation gets its own exhausted window, not the healthy peer or a foreign identity', async t => {
-  const f = await fixture(t, { persistBindings: true, now: () => clockStart, reply: ok });
-  const parent = await f.send();
-  assert.equal(parent.status, 200);
-  assert.equal(await parent.text(), completed);
-  recordQuota(f, 'alpha', ownerA, clockStart, windowAt(100, clockStart + 6880000), windowAt(47, clockStart + 604800000));
-  recordQuota(f, 'alpha', ownerB, clockStart, windowAt(100, clockStart + 10000), windowAt(0, clockStart + 604800000));
-  const response = await f.send({ body: JSON.stringify({ model, input: 'next', previous_response_id: 'resp_fixture' }) });
-  assert.equal(response.status, 429);
-  assert.equal((await response.json()).error.code, 'quota_exhausted');
-  assert.equal(response.headers.get('retry-after'), '6880');
-  assert.deepEqual(f.calls.map(c => c.id), ['alpha']);
 });
 
 test('a short rate limit waits once and finishes on the same account', async t => {

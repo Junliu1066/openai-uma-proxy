@@ -84,7 +84,8 @@ function timeOf(value, kind) {
   const line = node('span');
   const counter = node('span');
   counter.dataset.countdown = kind;
-  line.append(time, ' · ', counter);
+  line.title=time.textContent;
+  line.append(time, kind==='reset'?'':' · ', counter);
   return line;
 }
 
@@ -127,6 +128,18 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
     button.disabled = blocked;
     button.dataset.switcherAction = `${key}:${row.id}`;
     button.setAttribute('aria-label', `${label}：${row.id}`);
+    button.title=label;
+    if(!waiting&&key==='codex-desktop'&&label.startsWith('打开')){
+      button.textContent='打开桌面版';button.setAttribute('aria-label',`打开桌面版：${row.id} · Codex 桌面版`);
+    }
+    if(!waiting&&key==='codex-cli')button.textContent='CLI';
+    if(['manage','refresh'].includes(key)&&!waiting){
+      const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+      svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+      const path=document.createElementNS(svg.namespaceURI,'path');
+      path.setAttribute('d',key==='manage'?'M3 7h5m4 0h9M3 17h9m4 0h5M8 4v6m8 4v6':'M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2');
+      svg.append(path);button.replaceChildren(svg);
+    }
     if (primary) button.className = 'primary';
     if (waiting) button.setAttribute('aria-disabled', 'true');
     button.addEventListener('click', () => { if (!blocked && !waiting) handler(); });
@@ -140,7 +153,8 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
     const identity = node('header');
     const email = row.usage?.email || row.email;
     identity.append(node('h3', email || row.id || '—'));
-    if (email) identity.append(node('small', row.id));
+    if (email) identity.title=row.id;
+    identity.className = 'switcher-identity';
 
     const authorizingNow = authorizing(row);
     const reauthorization = latest.logins?.find(item => item.id === row.id && item.reauthorizing);
@@ -152,6 +166,7 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
     const planBadge = node('span', planLabels.get(planType) ?? (planType || '—'));
     planBadge.title = '套餐';
     const tagBadge = node('span', membership.name);
+    if(!email)identity.append(node('small','OpenAI'));
     if (membership.id) tagBadge.dataset.tagColor = membership.rule?.color ?? 'blue';
     const healthBadge = node('span', authorizingNow ? (reauthorization ? '重新授权中' : '授权中') : states[state] ?? '—');
     healthBadge.dataset.state = authorizingNow ? 'authorizing' : state;
@@ -168,7 +183,7 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
     details.className = 'switcher-detail';
     for (const [label, value, kind] of [
       ['订阅到期', row.usage?.subscription?.expiresAt, 'subscription'],
-      ['额度更新', row.usage?.fetchedAt],
+      ['额度更新', Number.isFinite(row.usageAt) ? new Date(row.usageAt).toISOString() : row.usage?.fetchedAt],
     ]) {
       const valueLine = node('dd');
       valueLine.append(timeOf(value, kind));
@@ -192,7 +207,8 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
       const label = launch?.pending === target ? `正在打开 ${desktop ? '桌面版' : 'CLI'}…`
         : desktop && waitingForDesktop ? '正在准备桌面版…' : relogin ? '重新登录桌面版' : `打开 ${client}`;
       actions.append(rowButton(row, target, label, () => {
-        if (!relogin || confirm('是否重新登录此账号的独立 Codex 桌面版？此操作仅更新此账号的桌面登录。')) launcher.launch(row.id, target, relogin);
+        const question=relogin?'重新登录此账号的独立 Codex 桌面版？此操作仅更新此账号的桌面登录。':`使用此账号打开 ${client}？`;
+        if(confirm(`${question}\n${email||row.id} · ${row.id}\n请在客户端确认当前登录身份与工作区。`))launcher.launch(row.id,target,relogin);
       }, {
         blocked: busy || Boolean(authorizationBlock || (!desktop && cliBlock)),
         waiting: Boolean(launch?.pending) || (desktop && waitingForDesktop), primary: desktop,
@@ -229,6 +245,8 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
       feedback.setAttribute('role', failed ? 'alert' : 'status');
       footer.append(feedback);
     }
+    identity.append(healthBadge);
+    if(email)badges.append(node('span',row.id));
     card.append(identity, badges, quotas, details, footer);
     return card;
   }
@@ -264,6 +282,9 @@ export function createAccountSwitcher({ tagOf, stateOf, states, authorizing, add
       .map(row => ({ row, quota: quotaWindows(row.usage) }));
     if (sort.value) ordered.sort((a, b) => (remaining(b.quota[sort.value]) ?? -1) - (remaining(a.quota[sort.value]) ?? -1));
 
+    const ready=ordered.filter(({row})=>stateOf(row)==='ready').length;
+    const low=ordered.filter(({quota})=>windows.some(([key])=>remaining(quota[key])<=20)).length;
+    $('switcher-count').textContent=`共 ${ordered.length} 个账号 · ${ready} 可用 · ${low} 个额度偏低`;
     addButton.disabled = busy;
     refreshButton.disabled = busy || !accounts.some(row => row.authorized && row.enabled);
     const pending = usageStatus();

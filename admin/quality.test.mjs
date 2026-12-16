@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { answer, qualityModel } from './quality.mjs';
+import { answer, diagnosticQuestions, qualityModel } from './quality.mjs';
 
 function stream(events) {
   const frames = events.map(e => 'data: '+JSON.stringify(e)+'\r\n\r\n').join('');
@@ -48,6 +48,29 @@ test('quality 429 keeps header hints on unreadable bodies and does not invent de
   const date = new Date(Date.now() + 30_000).toUTCString();
   const r = await answer(rejection('{}', {'retry-after':date}), 'model', 'q', 500, 256);
   assert.ok(r.retryAfter >= 28 && r.retryAfter <= 30);
+});
+
+test('disabled account 429 refines the original captured hold and reports only bounded evidence', async () => {
+  const stamp = {owner:'test-owner'};
+  for (const size of [10, 17000]) {
+    let captured, refined;
+    const health = {
+      capture:()=>stamp, readSnapshot:()=>({storageOK:true,faults:[]}), allowed:()=>true,
+      beginLimit(id,model,initial,attempt) { captured=attempt; return failure=>{ refined=failure; }; },
+    };
+    const body = JSON.stringify({error:{code:'usage_limit_reached',resets_in_seconds:45,message:'private'.repeat(Math.ceil(size/7))}});
+    const response = await rejection(body,{'retry-after':'7'})();
+    response.setTimeout = () => {};
+    const ask = diagnosticQuestions({id:'example',owner:stamp.owner,model:'model',health,now:Date.now,
+      current:()=>true,exhausted:()=>false,send:async()=>response});
+    const result = await ask('prompt',500);
+    assert.equal(captured,stamp);
+    assert.equal(refined.reason,'quota');
+    assert.equal(result.status,429);
+    assert.equal(result.retryAfter,size===10 ? 45 : 7);
+    assert.match(result.error,size===10 ? /上游.*额度/ : /请求受限/);
+    assert.doesNotMatch(result.error,/private/);
+  }
 });
 
 test('an interrupted numeric answer is not scored', async () => {

@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validId, readAccounts } from '../pool/accounts.mjs';
-import { createAdminService } from './service.mjs';
+import { validId, readAccounts } from '../pool/account-catalog.mjs';
+import { createResidentService } from '../runtime/resident.mjs';
 
 const usage = '用法：node admin/resident.mjs <已入池账号别名> | --pool';
 
@@ -38,6 +38,14 @@ async function startPoolResident(createService, accounts, reconcileIntervalMs) {
         // Unauthorized accounts, port conflicts and failed children don't stop the gateway.
       }
     }
+    if (!closed) {
+      try {
+        await service.refreshResetQuotas?.();
+      } catch {
+        // A catalog race must not stop inventory reconciliation or the next pass.
+        console.warn('本轮未能核对额度重置，下一轮将重新检查。');
+      }
+    }
   }
 
   function pass() {
@@ -65,7 +73,7 @@ async function startPoolResident(createService, accounts, reconcileIntervalMs) {
 }
 
 export async function startResident(id, {
-  createService = createAdminService, accounts = readAccounts, onFailure = () => {}, reconcileIntervalMs = 10_000,
+  createService = createResidentService, accounts = readAccounts, onFailure = () => {}, reconcileIntervalMs = 10_000,
 } = {}) {
   if (id === '--pool') return startPoolResident(createService, accounts, reconcileIntervalMs);
   if (!validId(id)) throw new Error(usage);

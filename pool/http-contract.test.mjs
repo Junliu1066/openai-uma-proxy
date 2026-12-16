@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { clientKey, gateway } from './gateway.mjs';
 import { createHealth } from './health.mjs';
+import { createPolicy } from './policy.mjs';
 
 const loop = '127.0.0.1';
 const release = new URL('../.build/CLIProxyAPI_8.1.16_darwin_aarch64.tar.gz', import.meta.url);
@@ -122,8 +123,18 @@ test('固定版 HTTP 两跳：JSON、连续 SSE、拒绝与已输出后断流', 
       try { tapPort = await listen(tap, candidate); break; } catch (e) { if (e.code !== 'EADDRINUSE') throw e; }
     }
     assert.ok(tapPort, 'no available fixture listener');
+    const authDir = join(dir, 'accounts', 'fixture', 'auth');
+    mkdirSync(authDir, { recursive: true, mode: 0o700 });
+    const claims = {
+      sub: 'contract-fixture',
+      'https://api.openai.com/auth': { chatgpt_user_id: 'fixture-user', chatgpt_account_id: 'fixture-workspace', chatgpt_plan_type: 'team' },
+    };
+    const access_token = 'a.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.c';
+    writeFileSync(join(authDir, 'fixture.json'), JSON.stringify({
+      type: 'codex', access_token, refresh_token: 'fixture-refresh', account_id: 'fixture-workspace',
+    }), { mode: 0o600 });
     const proxy = gateway({ root: dir, accounts: () => [{ id: 'fixture', enabled: true, port: tapPort }], backendKey: () => backendKey,
-      health: createHealth() });
+      health: createHealth(), policy: createPolicy({ config: {} }), qualityConfig: null, recoveryConfig: { enabled: false } });
     servers.push(proxy);
     const port = await listen(proxy);
     let turn;

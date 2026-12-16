@@ -1,7 +1,9 @@
 import { request } from 'node:http';
-import { validId } from './accounts.mjs';
+import { validId } from './account-catalog.mjs';
 import { modelId } from './observe.mjs';
 import { failureOf } from './health.mjs';
+import { parseEvidence } from './response-metadata.mjs';
+import { recoveryLimits } from './recovery-budget.mjs';
 
 const questions = [
   ['What is 17 plus 26?', '43'],
@@ -19,7 +21,7 @@ async function readJson(response) {
     if ((size += chunk.byteLength) > 64 * 1024) throw new Error('探测响应过大');
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks, size).toString('utf8'));
+  return parseEvidence(Buffer.concat(chunks, size));
 }
 
 // Explicit direct transport: do not inherit a global fetch dispatcher or HTTP proxy.
@@ -37,8 +39,8 @@ function postLocal(url, { headers, signal, body }) {
 
 // Shared by recovery and quality. Only the named local instance is contacted;
 // no redirect, fallback, retry, session state or gateway key is used here.
-export function createQualityProbe({ accounts, backendKey, reserveProbe, beginLimit, onLimit, capture = () => null, now = Date.now, fetchImpl = postLocal }) {
-  return async ({ id, model, input, signal }) => {
+export function createQualityProbe({ accounts, backendKey, recoveryBody, reserveProbe, beginLimit, onLimit, capture = () => null, now = Date.now, fetchImpl = postLocal }) {
+  return async ({ id, model, input, signal, beforeSend }) => {
     let release, deadline;
     try {
       if (signal?.aborted || !validId(id) || !modelId(model) || typeof input !== 'string' || !input || input.length > 512) return unavailable();
@@ -48,10 +50,14 @@ export function createQualityProbe({ accounts, backendKey, reserveProbe, beginLi
       const key = backendKey(id, row.port);
       if (!key || typeof key !== 'string') return unavailable();
       const path = '/v1/responses';
-      const body = Buffer.from(JSON.stringify({ model, input, stream: false, store: false, max_output_tokens: 64 }));
-      release = reserveProbe({ id, model, path, body });
-      if (typeof release !== 'function') return { ...unavailable(), issue: '当前账号、并发或请求预算限制了测试，请稍后重试。' };
-      if (stamp?.owner !== capture(id)?.owner) return unavailable();
+      const base = Buffer.from(JSON.stringify({
+        model, input, stream: false, store: false, max_output_tokens: recoveryLimits.outputTokens,
+      }));
+      const body = recoveryBody ? recoveryBody(id, stamp?.owner, base) : base;
+      let reason = '未能取得复测许可', wait = 0;
+      release = reserveProbe({ id, model, path, body, onDenied: (message, seconds) => { reason = message; wait = seconds; } });
+      if (typeof release !== 'function') return { ...unavailable(), issue: `测试未发出：${reason}。${wait > 0 ? `${wait} 秒后可再试。` : ''}` };
+      if (signal?.aborted || stamp?.owner !== capture(id)?.owner || (beforeSend && !beforeSend(row))) return unavailable();
       deadline = AbortSignal.timeout(12_000);
       const response = await fetchImpl(`http://127.0.0.1:${row.port}${path}`, {
         method: 'POST', redirect: 'error', body, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
@@ -74,15 +80,19 @@ export function createQualityProbe({ accounts, backendKey, reserveProbe, beginLi
       else if (failure && (!recordedFailure || failure.reason !== fromHeaders?.reason || failure.until !== fromHeaders?.until)) {
         recordedFailure = publish(failure);
       }
-      if (response.status !== 200 || failure || payload?.error || payload?.status !== 'completed' || payload.model !== model) {
+      if (response.status !== 200 || failure || payload?.error != null || payload?.response != null ||
+          payload?.incomplete_details != null || payload?.status !== 'completed' || payload.model !== model) {
         const issue = deadline.aborted ? '读取响应超时。' : response.status !== 200 ? '请求失败（HTTP ' + response.status + '）。'
           : payload?.model && payload.model !== model ? '返回模型与指定模型不一致。' : '未收到完整有效的模型响应。';
         return { ...unavailable(response.status, failure), recordedFailure, issue };
       }
-      const messages = Array.isArray(payload.output) && payload.output.filter(item => item?.type !== 'reasoning');
-      const msg = messages?.[0];
-      if (messages.length !== 1 || msg?.type !== 'message' || msg.role !== 'assistant' || msg.status && msg.status !== 'completed' ||
-          msg.content?.length !== 1 || msg.content[0]?.type !== 'output_text') return unavailable(response.status);
+      if (payload.id !== undefined && (typeof payload.id !== 'string' || !payload.id.trim() || payload.id.length > 512)) return unavailable(response.status);
+      if (!Array.isArray(payload.output) || payload.output.some(item => !item || item.error != null ||
+          (item.status !== undefined && item.status !== 'completed'))) return unavailable(response.status);
+      const messages = payload.output.filter(item => item.type !== 'reasoning');
+      const [msg] = messages;
+      if (messages.length !== 1 || msg.type !== 'message' || msg.role !== 'assistant' || !Array.isArray(msg.content) ||
+          msg.content.length !== 1 || msg.content[0]?.type !== 'output_text' || msg.content[0].error != null) return unavailable(response.status);
       const answer = msg.content[0].text;
       if (typeof answer !== 'string' || !answer.trim() || answer.length > 1024) return unavailable(response.status);
       return { success: true, status: 200, model, answer: answer.trim() };

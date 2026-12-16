@@ -23,8 +23,8 @@ function fixture(t, { answer, exit }) {
 }
 
 test('出口助手回报成功时如实返回节点和 IP', async (t) => {
-  const root = fixture(t, { answer: '{"node":"新加坡示例 中继","ip":"192.0.2.100"}', exit: 0 });
-  assert.deepEqual(await repointExit(root, { port: 17921 }), { node: '新加坡示例 中继', ip: '192.0.2.100' });
+  const root = fixture(t, { answer: '{"node":"新加坡642 中继","ip":"50.7.252.188"}', exit: 0 });
+  assert.deepEqual(await repointExit(root, { port: 17921 }), { node: '新加坡642 中继', ip: '50.7.252.188' });
 });
 
 test('出口助手报错时抛出可直接展示的原因', async (t) => {

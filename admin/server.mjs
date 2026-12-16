@@ -17,6 +17,7 @@ const assetPaths = new Map([
   ['/dashboard.css', ['dashboard.css', 'text/css']],
   ['/credentials.js', ['credentials.js', 'text/javascript']],
   ['/app.js', ['app.js', 'text/javascript']],
+  ['/refresh-channel.js', ['refresh-channel.js', 'text/javascript']],
   ['/launch.js', ['launch.js', 'text/javascript']],
   ['/account-switcher.js', ['account-switcher.js', 'text/javascript']],
   ['/account-switcher.css', ['account-switcher.css', 'text/css']],
@@ -155,6 +156,11 @@ export function createAdminServer({ root = defaultRoot, service = createAdminSer
         }
         if (req.method === 'POST' && req.url === '/api/action') {
           const input = await readJson(req, res);
+          // A legacy client can issue a first key, but it cannot blindly replace
+          // or revoke an existing one. Two HTTP calls may arrive on separate ticks.
+          if (['key-create', 'key-revoke'].includes(input.action) && !Object.hasOwn(input, 'expectedVersion')) {
+            input.expectedVersion = null;
+          }
           return send(res, 200, { ok: true, details: await service.action(input) });
         }
       }

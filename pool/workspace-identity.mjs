@@ -1,35 +1,12 @@
 import { linkSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { assertIdentityTransition } from './identity-guard.mjs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const mismatch = '授权身份与目标工作区不匹配或无法核实。请在官方授权页选择目标工作区后重新授权。';
-export const samePlan = (a, b) => Boolean(a && b && (a === b || ['team','business'].includes(a) && ['team','business'].includes(b)));
-const valid = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
-export function claims(token) {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3 || parts.some(part => !part)) return null;
-    const data = JSON.parse(Buffer.from(parts[1], 'base64url'));
-    const auth = data['https://api.openai.com/auth'];
-    return { id: auth.chatgpt_account_id, plan: auth.chatgpt_plan_type, owner: data.sub, issuer: data.iss, expires: data.exp };
-  } catch { return null; }
-}
-
-export function matches(record, id = record.account_id, plan = record.plan_type) {
-  const access = claims(record.access_token);
-  if (!valid(id) || access?.id !== id || !valid(access.plan) || (plan && !samePlan(access.plan, plan))) return false;
-  if (!record.id_token) return true;
-  const identity = claims(record.id_token);
-  return identity?.id === id && samePlan(identity.plan, access.plan);
-}
-
-export function requireWorkspace(record, directory) {
-  if (!matches(record) || (directory && lstatSync(join(directory, 'workspace-blocked'), { throwIfNoEntry: false }))) {
-    throw Object.assign(new Error(mismatch), { code: 'workspace_mismatch' });
-  }
-  return { id: record.account_id, plan: claims(record.access_token).plan };
-}
+import { claims, mismatch, requireWorkspace, samePlan, valid } from './workspace-claims.mjs';
+import { workspaceChoice } from './workspace-verifier.mjs';
+export { claims, matches, mismatch, requireWorkspace, samePlan } from './workspace-claims.mjs';
 
 function readSingle(dir, optional = false) {
   const stat = lstatSync(dir);
@@ -97,7 +74,8 @@ export async function commitLogin(directory, stage, target, plan, verify) {
       (expectedPlan && !samePlan(actual.plan, expectedPlan))) throw Error(mismatch);
   if (old) {
     const before = claims(old.record.access_token), after = claims(record.access_token);
-    if (!before?.owner || before.owner !== after.owner || before.issuer !== after.issuer) throw Error(mismatch);
+    if (!before?.owner || before.owner !== after.owner || before.issuer !== after.issuer ||
+        (before.user && before.user !== after.user)) throw Error(mismatch);
   }
   if (!(claims(record.access_token).expires * 1000 > Date.now())) throw Error(mismatch);
   const verified = old || target || plan
@@ -107,6 +85,11 @@ export async function commitLogin(directory, stage, target, plan, verify) {
   const current = readSingle(auth, true);
   if (current?.path !== old?.path || JSON.stringify(current?.record) !== JSON.stringify(old?.record)) throw Error(mismatch);
   const data = { ...record, ...verified, uma_workspace_selected: true };
+  requireWorkspace(data);
+  const account = resolve(directory);
+  if (basename(dirname(account)) === 'accounts') {
+    assertIdentityTransition(dirname(dirname(account)), basename(account), data);
+  }
   const tmp = join(auth, '.login-' + randomUUID());
   try {
     writeFileSync(tmp, JSON.stringify(data) + '\n', { flag: 'wx', mode: 0o600 });
@@ -118,10 +101,7 @@ async function runCli([op, directory, stage, proxy]) {
   if (op === 'commit') {
     const proxyPort = Number(new URL(proxy).port);
     await commitLogin(directory, stage, process.env.UMA_LOGIN_TARGET, process.env.UMA_LOGIN_PLAN,
-      async (record, target) => {
-        const { workspaceChoice } = await import('../admin/workspaces.mjs');
-        return workspaceChoice(record, { proxyPort }, target);
-      });
+      (record, target) => workspaceChoice(record, { proxyPort }, target));
   } else if (op === 'check') {
     const identity = requireWorkspace(readSingle(join(directory, 'auth')).record, directory);
     console.log(identity.id, identity.plan);
@@ -129,7 +109,6 @@ async function runCli([op, directory, stage, proxy]) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  // The verifier imports this module. Finish module evaluation before waiting for it.
   runCli(process.argv.slice(2)).catch(() => {
     console.error('UMA_WORKSPACE_MISMATCH');
     console.error(mismatch);

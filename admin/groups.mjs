@@ -1,12 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readGroups } from '../pool/groups-catalog.mjs';
 
-// Membership is display metadata. Never rewrite account IDs, credentials or routing.
-export function readGroups(root) {
-  try { return JSON.parse(readFileSync(join(root, 'groups.json'), 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-}
+export { readGroups };
 
 export function changeGroups(root, { action, group, name, ids = [] }, ErrorType) {
   const invalid = message => { throw new ErrorType(400, 'invalid_group', message); };

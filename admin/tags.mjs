@@ -1,16 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readTags, validRule } from '../pool/tags-catalog.mjs';
 
-export function validRule(r) {
-  return r && ['blue','green','amber','purple','gray'].includes(r.color)
-    && typeof r.enabled === 'boolean' && ['high','normal','low','trial'].includes(r.priority)
-    && (r.limit === null ? r.priority !== 'trial' : Number.isSafeInteger(r.limit) && r.limit > 0);
-}
-export function readTags(root) {
-  try { return JSON.parse(readFileSync(join(root, 'tags.json'), 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-}
+export { readTags, validRule };
 
 export function changeTags(root, { action, tag, name, rule, ids = [] }, ErrorType) {
   const invalid = message => { throw new ErrorType(400, 'invalid_tag', message); };
