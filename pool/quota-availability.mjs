@@ -5,6 +5,8 @@ import { healthStore, quotaRetryStore, quotaStore } from './health-store.mjs';
 import { validTime } from './retry-time.mjs';
 
 const windows = ['primary', 'secondary'];
+export const validReadingVersion = value => typeof value === 'string' &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const validSpan = n => Number.isSafeInteger(n) && n > 0 && n <= 8.64e12;
 const validPlan = plan => typeof plan === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(plan);
 const validWindow = w => w && windows.includes(w.slot) && (w.seconds === null || validSpan(w.seconds)) &&
@@ -179,19 +181,23 @@ export function quotaAvailability(root) {
       let recoveredVersion;
       if (!blocked && previous?.blocked) {
         if (started <= previous.at) return rows;
-        if (!coversHold(previous, readings, started)) {
-          if (usage.limitReached !== false || !restartedPair(previous, readings, started)) return rows;
-          // A legacy five-hour fault can differ from the measured end by
-          // sub-second rounding plus transport delay. Never match a newer fault.
-          if (!previous.confirmedVersion) {
-            let faults;
-            try { faults = healthStore(root).read({ create: false }); } catch { return rows; }
-            const fault = faults.find(f => f.id === account &&
-              f.owner === owner && f.reason === 'quota' && f.count === 1 && !f.shared &&
-              !f.pendingPid && !f.trial && !f.leaseUntil && f.since <= previous.started &&
-              Number.isFinite(f.until) && f.until <= started && Math.abs(f.until - previous.exhaustedReset) <= 2000);
-            recoveredVersion = fault?.version;
-          }
+        if (!coversHold(previous, readings, started) &&
+            (usage.limitReached !== false || !restartedPair(previous, readings, started))) return rows;
+        // Retry-After rounding affects normal five-hour rollovers too. Bind the
+        // proof to the exact old fault before discarding the exhausted periods.
+        const end = previous.exhaustedReset;
+        const short = previous.periods?.find(w => w.seconds === 18000 && w.reset === end);
+        if (usage.limitReached === false && end > previous.at && end <= started &&
+            short?.plan && short.plan === usage.planType &&
+            previous.periods.some(w => w.seconds === 604800 && w.plan === short.plan) &&
+            [18000,604800].every(seconds => readings.some(w => w.seconds === seconds && w.reset > started))) {
+          let faults;
+          try { faults = healthStore(root).read({ create: false }); } catch { return rows; }
+          const fault = faults.find(f => f.id === account &&
+            f.owner === owner && f.reason === 'quota' && f.count === 1 && !f.shared &&
+            !f.pendingPid && !f.trial && !f.leaseUntil && f.since <= previous.started &&
+            Number.isFinite(f.until) && f.until <= started && Math.abs(f.until - end) <= 2000);
+          recoveredVersion = fault?.version;
         }
       }
       accepted = true;
@@ -270,6 +276,31 @@ export function quotaAvailability(root) {
     const samples = new Map();
     return {blocked:snapshot(samples), samples};
   }
+  // Receipt alone cannot prove the query started after the fault expired.
+  // Keep dispatch metadata private and never pick a winner among duplicate rows.
+  function trialReading(fault, now) {
+    const { id, owner, since, until } = fault ?? {};
+    if (!id || ![since, until, now].every(t => validTime(t) && Number.isSafeInteger(t))) return null;
+    let matches;
+    try {
+      matches = validate(store.read({ create:false })).filter(row => row.account === id && row.owner === owner);
+    } catch { return null; }
+    if (matches.length !== 1) return null;
+    const [row] = matches;
+    const { started, at } = row;
+    if (row.blocked || row.required.length || row.periods?.length || row.exhaustedReset != null ||
+        row.resetRetryAt !== undefined || !Number.isSafeInteger(started) || !Number.isSafeInteger(at) ||
+        started <= since || started < until || started > at || at > now || now - at >= 120_000) return null;
+    const entry = decodeSample(row);
+    if (!validReadingVersion(entry?.version)) return null;
+    const readings = [entry.value.primary, entry.value.secondary];
+    for (const seconds of [18000, 604800]) {
+      const window = readings.find(w => w?.windowSeconds === seconds);
+      const percent = measuredPercent(window);
+      if (percent === null || percent >= 100 || !(Date.parse(window.resetAt) > now)) return null;
+    }
+    return { version:entry.version, started, at };
+  }
   function confirmedFaults(identity) {
     const rows = validate(store.read());
     return fault => rows.some(row => row.account === fault.id && row.owner === fault.owner &&
@@ -287,5 +318,5 @@ export function quotaAvailability(root) {
     };
   }
   return { record, view, snapshot:() => snapshot(), confirmedFaults, replacedFaults, dueResets, reserveReset, ownsReset,
-    readPermit, deferRead };
+    readPermit, deferRead, trialReading };
 }

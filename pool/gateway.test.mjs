@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, statSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -233,6 +233,48 @@ test('invalid local key explains the entry mismatch before touching the pool', a
   assert.equal(f.results.length, 0);
 });
 
+test('额度写入期间初次选路拒绝派发，锁释放后新请求恢复，坏记录仍拒绝', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'quota-admission-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const f = await fixture(t, {...pooled, root, persistBindings:true});
+  quotaAvailability(root).snapshot();
+  const dir = join(root, 'routing-quota'), lock = join(dir, 'write.lock');
+  async function denied() {
+    const res = await f.send({key:'pool'});
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error.code, 'quota_state_unavailable');
+  }
+  mkdirSync(lock, {mode:0o700});
+  await denied();
+  assert.equal(f.calls.length, 0);
+  rmdirSync(lock);
+  const next = await f.send({key:'pool'});
+  assert.equal(next.status, 200);
+  assert.equal(await next.text(), sse);
+  writeFileSync(join(dir, 'availability.json'), '{');
+  await denied();
+  assert.equal(f.calls.length, 1);
+});
+
+for (const key of ['pool', clientKey('alpha', keyA)]) {
+  test(`混合故障：${key === 'pool' ? '号池' : '固定'}入口的命名请求仍能在原账号恢复`, async t => {
+    const root = mkdtempSync(join(tmpdir(), 'quota-user-trial-'));
+    t.after(() => rmSync(root, {recursive:true, force:true}));
+    const now = () => 1000;
+    const health = createHealth({root, now, identity});
+    const successBody = sse.replace('"status":"completed"', '"model":"fixture","status":"completed"');
+    const f = await fixture(t, {...pooled, root, now, health, persistBindings:true, successBody});
+    assert.ok(health.recordFailure('alpha', 'fixture', {reason:'quota', until:1000}));
+    assert.ok(health.recordFailure('alpha', null, {reason:'temporary', until:1000}));
+    assert.ok(health.recordFailure('alpha', 'other', {reason:'overload', until:2000}));
+    const response = await f.send({key});
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), successBody);
+    assert.deepEqual(f.calls.map(row => row.id), ['alpha']);
+    assert.deepEqual(health.snapshot().map(row => [row.reason, row.model]), [['overload', 'other']]);
+  });
+}
+
 test('header timeout closes the backend without replaying the generation', { timeout: 5000 }, async t => {
   const records = [];
   let closed;
@@ -241,6 +283,7 @@ test('header timeout closes the backend without replaying the generation', { tim
     onRequest: row => records.push(row), reply: res => res.once('close', closed) });
   const res = await f.send({ key: 'pool' });
   assert.equal(res.status, 504);
+  assert.equal(res.headers.get('x-should-retry'), 'false');
   assert.equal((await res.json()).error.code, 'upstream_header_timeout');
   await disconnected;
   assert.equal(f.calls.length, 1);

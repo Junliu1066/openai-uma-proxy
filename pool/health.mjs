@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { routingIdentity } from './account-identity.mjs';
 import { validId } from './account-catalog.mjs';
 import { modelId } from './observe.mjs';
-import { quotaAvailability } from './quota-availability.mjs';
+import { quotaAvailability, validReadingVersion } from './quota-availability.mjs';
 import { healthStore } from './health-store.mjs';
 import { relayDelivery, retryVeto } from './delivery.mjs';
 import { readCredential } from './credential-reader.mjs';
@@ -305,13 +305,52 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
   function beginTrial(id, model, expected, { scopeQuota = false } = {}) {
     return reserveTrial(id, model, { domain: true, expected, scopeQuota });
   }
+  // A resident question is not business traffic. It may prove exactly one
+  // unmerged quota, never an account-wide 503 or a second, unrelated failure.
+  function idleQuotaTarget(list, limits) {
+    const [fault] = list;
+    return list.length === 1 && limits.length === 1 && limits[0] === fault &&
+      fault.reason === 'quota' && fault.model === null && !fault.shared && fault.count === 1 &&
+      fault.pendingPid === undefined && Number.isFinite(fault.until) ? fault : null;
+  }
+  // Optional state may have changed on disk while the question was in flight.
+  // Never coerce its fields or let damaged metadata poison the shared write lock.
+  function validIdleQuota(last, since) {
+    return validReadingVersion(last?.readingVersion) && Number.isSafeInteger(last.count) &&
+      last.count >= 1 && last.count <= 5 && Number.isSafeInteger(last.at) && last.at >= since &&
+      validTime(last.nextAt) && last.nextAt === last.at + backoff(last.count);
+  }
+  function idleReading(fault, time, sent) {
+    const reading = availability?.trialReading(fault, time);
+    if (!reading) return null;
+    const last = fault.idleQuota;
+    if (last === undefined) return sent ? null : reading.version;
+    if (!validIdleQuota(last, fault.since) || last.at > time) return null;
+    if (sent) return last.readingVersion === reading.version ? reading.version : null;
+    return time >= last.nextAt && reading.started > last.at && reading.version !== last.readingVersion
+      ? reading.version : null;
+  }
+  function idleQuotaCandidate(id, model) {
+    if (!availability || !modelId(model)) return null;
+    const rows = read(), time = now();
+    if (busy || broken) return null;
+    const fault = idleQuotaTarget(relevant(rows, id, model), sharedLimits(rows, true));
+    if (!fault?.owner || fault.owner !== identity(id) || !due(fault, time)) return null;
+    const readingVersion = idleReading(fault, time, false);
+    if (!readingVersion) return null;
+    return { id, model, owner:fault.owner, version:fault.version, readingVersion };
+  }
+  function beginIdleQuotaTrial(id, model, proof) {
+    if (!proof || proof.id !== id || proof.model !== model || !proof.readingVersion) return null;
+    return reserveTrial(id, model, { domain:true, scopeQuota:true, background:true, idleQuota:{...proof} });
+  }
   function beginTransientTrial(id, model, owner, { scopeQuota = false, background = false } = {}) {
     return reserveTrial(id, model, { owner, scopeQuota, background });
   }
   function beginOverloadTrial(id, model, owner) {
     return reserveTrial(id, model, { owner, overloadOnly: true });
   }
-  function reserveTrial(id, model, { owner, domain, expected, scopeQuota, overloadOnly, background }) {
+  function reserveTrial(id, model, { owner, domain, expected, scopeQuota, overloadOnly, background, idleQuota }) {
     const transient = background ? isTransientFault : isRequestTrialFault;
     const attempt = capture(id);
     if (!modelId(model) || !attempt.owner || (!domain && owner !== attempt.owner)) {
@@ -338,6 +377,11 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
       }
       if (overloadOnly && (list.length !== 1 || !exactOverload(list[0]))) {
         return null;
+      }
+      if (idleQuota) {
+        const fault = idleQuotaTarget(list, limits);
+        if (!fault || fault.owner !== idleQuota.owner || fault.version !== idleQuota.version ||
+            idleReading(fault, time, sent) !== idleQuota.readingVersion) return null;
       }
       if (domain) {
         if (!list.some(domainLimit) || !sharedProven(limits) || !limits.every(ready)) {
@@ -401,7 +445,18 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
           // A changed owner or superseded lease must not replace newer evidence.
           const original = rows.filter(f => mine(f) && versions.has(f.version));
           const ownsAttempt = original.length === versions.size && same(id, attempt);
-          const newRejection = failure && ownsAttempt &&
+          if (idleQuota && ownsAttempt) {
+            const last = original[0].idleQuota;
+            if (validIdleQuota(last, original[0].since) && last.readingVersion === idleQuota.readingVersion) {
+              last.at = Math.max(last.at, now());
+              last.nextAt = last.at + backoff(last.count);
+            }
+          }
+          // Merging another quota changes its version but retains our token.
+          // It vetoes clearance, not independent refusals for this same owner.
+          const retainedLease = idleQuota && rows.some(f => mine(f) && f.id === id &&
+            f.reason === 'quota' && f.owner === attempt.owner) && same(id, attempt);
+          const newRejection = failure && (ownsAttempt || retainedLease) &&
             !relevant(rows, id, model).some(f => f.reason === failure.reason);
           if (failure && (domainLimit(failure) || newRejection)) {
             const next = record(rows, id, model, failure, null, attempt);
@@ -449,6 +504,13 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
         }
         // Persist a fallback deadline before handing off to the transport. A dead
         // PID after dispatch is uncertain delivery, unlike an abandoned reservation.
+        if (idleQuota) {
+          const [fault] = list;
+          const count = Math.min(5, (fault.idleQuota?.count ?? 0) + 1), at = now();
+          // Keep the server's count, version and deadline intact for real traffic
+          // and for the independent official quota reconciliation path.
+          fault.idleQuota = { readingVersion:idleQuota.readingVersion, count, at, nextAt:at + backoff(count) };
+        }
         for (const f of list.filter(transient)) {
           f.count++;
           f.until = now() + backoff(f.count);
@@ -635,6 +697,7 @@ export function createHealth({ root, now = Date.now, credential = id => localCre
     return { wait, message: broken ? '健康状态存储不可用，已停止路由。' : '当前没有可用账号。' + ([...causes].join('、') || '请检查账号是否已启用并运行') };
   }
   return { acquire, allowed, beginLimit, beginTrial, beginTransientTrial, beginOverloadTrial,
+    idleQuotaCandidate, beginIdleQuotaTrial,
     migrationTrial, trialAccounts, beginProbe, unavailable, snapshot, readSnapshot, releaseQuality, settleConfirmedQuota,
     sharedProven: () => { const rows = read(); return !broken && !busy && sharedProven(rows); },
     capture,

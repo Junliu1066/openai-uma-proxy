@@ -40,7 +40,7 @@ function postLocal(url, { headers, signal, body }) {
 // Shared by recovery and quality. Only the named local instance is contacted;
 // no redirect, fallback, retry, session state or gateway key is used here.
 export function createQualityProbe({ accounts, backendKey, recoveryBody, reserveProbe, beginLimit, onLimit, capture = () => null, now = Date.now, fetchImpl = postLocal }) {
-  return async ({ id, model, input, signal, beforeSend }) => {
+  return async ({ id, model, input, signal, beforeSend, leaseCurrent }) => {
     let release, deadline;
     try {
       if (signal?.aborted || !validId(id) || !modelId(model) || typeof input !== 'string' || !input || input.length > 512) return unavailable();
@@ -55,7 +55,7 @@ export function createQualityProbe({ accounts, backendKey, recoveryBody, reserve
       }));
       const body = recoveryBody ? recoveryBody(id, stamp?.owner, base) : base;
       let reason = '未能取得复测许可', wait = 0;
-      release = reserveProbe({ id, model, path, body, onDenied: (message, seconds) => { reason = message; wait = seconds; } });
+      release = reserveProbe({ id, model, path, body, leaseCurrent, onDenied: (message, seconds) => { reason = message; wait = seconds; } });
       if (typeof release !== 'function') return { ...unavailable(), issue: `测试未发出：${reason}。${wait > 0 ? `${wait} 秒后可再试。` : ''}` };
       if (signal?.aborted || stamp?.owner !== capture(id)?.owner || (beforeSend && !beforeSend(row))) return unavailable();
       deadline = AbortSignal.timeout(12_000);

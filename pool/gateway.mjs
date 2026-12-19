@@ -168,7 +168,13 @@ export function gateway({
     return policy.permits(id, 'pool') && !activeCounts.has(id) && !pendingRates.size &&
       !probeRestriction(id);
   }
-  function reserveProbe({ id, path, body, onDenied }, mode = 'scheduled') {
+  // An unmatched quota deadline can outlive the exhausted sample. Ask the
+  // normal reader for fresh evidence; never use the display value as a release.
+  function requestReading(id, owner) {
+    const row = accounts().find(r => r.id === id && r.enabled);
+    if (row && owner && owner === identity(id) && poolAvailable(row)) quotaForecast(row, availability.view());
+  }
+  function reserveProbe({ id, path, body, onDenied, leaseCurrent }, mode = 'scheduled') {
     // Report this reservation's decision; do not sample mutable gates again.
     const deny = (message, until) => {
       onDenied?.(message, Number.isFinite(until) ? Math.ceil((until - now()) / 1000) : 0);
@@ -181,7 +187,7 @@ export function gateway({
     if (mode === 'scheduled' && !policy.probeBudget) {
       return deny('未配置自动复测预算');
     }
-    if (mode === 'idle' && (!idleBudget || !idleEligible(id) || domainFaults()?.length !== 0)) {
+    if (mode === 'idle' && (!idleBudget || !idleEligible(id) || !leaseCurrent?.())) {
       return deny('当前不允许空闲复测');
     }
     const restriction = probeRestriction(id);
@@ -201,7 +207,7 @@ export function gateway({
         release();
         return deny(budgetReason(denial), now() + denial.retryAfter * 1000);
       }
-      if (mode === 'idle' && !idleBudget.reserve()) {
+      if (mode === 'idle' && (!leaseCurrent() || !idleBudget.reserve())) {
         release();
         return deny('自动复测未启用或预算已用完');
       }
@@ -1156,7 +1162,7 @@ export function gateway({
     // Never run the existing allow-list scheduler and the resident policy together.
     // An explicit override (including disabled/invalid) wins over the local opt-in.
     const resident = idleBudget && {
-      ...residentRecovery, budget: idleBudget, eligible: idleEligible,
+      ...residentRecovery, budget: idleBudget, eligible: idleEligible, requestReading,
     };
     recovery = startRecovery({
       health, accounts, available: poolAvailable, modelRecovery, now, resident,

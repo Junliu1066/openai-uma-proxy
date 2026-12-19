@@ -9,9 +9,10 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { gateway } from './gateway.mjs';
 import { createHealth } from './health.mjs';
-import { recoveryStore } from './health-store.mjs';
+import { healthStore, recoveryStore } from './health-store.mjs';
 import { createPolicy } from './policy.mjs';
 import { recoveryBudget } from './recovery-budget.mjs';
+import { quotaAvailability } from './quota-availability.mjs';
 import { startRecovery } from './recovery.mjs';
 
 const minute = 60_000;
@@ -133,6 +134,7 @@ async function fixture(t, options = {}) {
     root, now, identity, health, policy, persistBindings: true, accounts: () => [row],
     backendKey: () => 'local-fixture', qualityConfig: null, recoveryConfig: options.config,
     poolAvailable: () => options.available !== false, quotaHint: () => options.headroom ?? 100,
+    quotaForecast: options.forecast,
     modelRecovery: { instance: () => instance },
     residentRecovery: {
       connectionModel: model,
@@ -163,6 +165,221 @@ async function fixture(t, options = {}) {
   return { root, now, advance: ms => { time += ms; }, tick: () => tick?.(), row, calls, health,
     budget, fault, proxy, events, close };
 }
+
+test('到期未配对额度先自动重读，再由原账号一次复测恢复，无需用户流量', async t => {
+  const reads = [];
+  const f = await fixture(t, {forecast: row => reads.push(row.id)});
+  const store = quotaAvailability(f.root);
+  store.snapshot();
+  f.fault('quota', model, initial + minute);
+  await f.tick();
+  assert.deepEqual(reads, []);
+  f.advance(minute);
+  await f.tick();
+  assert.deepEqual(reads, ['alpha']);
+  assert.equal(f.calls.length, 0);
+  const window = windowSeconds => ({windowSeconds, usedPercent:12,
+    resetAt:new Date(f.now()+windowSeconds*1000).toISOString()});
+  const usage = {limitReached:false, planType:'team', primary:window(18000), secondary:window(604800)};
+  const publish = value => store.record('alpha',identity('alpha'),value,f.now(),f.now());
+  assert.ok(publish({...usage, secondary:null}));
+  await f.tick();
+  assert.equal(f.calls.length, 0);
+  f.advance(1000);
+  assert.ok(publish(usage));
+  await f.tick();
+  await f.tick();
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.events, ['restored']);
+  assert.deepEqual(f.health.snapshot(), []);
+  assert.equal(f.budget.status().lastDay, 1);
+});
+
+function publishQuota(f, started = f.now(), exhausted = false) {
+  const window = windowSeconds => ({ windowSeconds, usedPercent:exhausted ? 100 : 12,
+    resetAt:new Date(f.now() + windowSeconds * 1000).toISOString() });
+  const usage = { planType:'team', limitReached:exhausted, primary:window(18000), secondary:window(604800) };
+  assert.ok(quotaAvailability(f.root).record('alpha', identity('alpha'), usage, started, f.now()));
+}
+
+for (const [reason, name] of [['temporary', null], ['overload', null], ['connection', null], ['temporary', model]]) {
+  test(`后台额度复测不合并 ${reason}/${name}，真实命名请求仍能恢复`, async t => {
+    const f = await fixture(t);
+    f.fault('quota');
+    f.fault(reason, name);
+    f.advance(1);
+    publishQuota(f);
+    await f.tick();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.budget.status().lastDay, 0);
+    assert.deepEqual(f.health.snapshot().map(row => row.reason), ['quota', reason]);
+    const real = f.health.beginTrial('alpha', model, undefined, {scopeQuota:true});
+    assert.ok(real.beforeSend());
+    assert.ok(real(null, true));
+    assert.deepEqual(f.health.snapshot(), []);
+  });
+}
+
+test('后台额度成功只清该额度，保留另一模型的故障', async t => {
+  const f = await fixture(t);
+  f.fault('quota');
+  f.fault('temporary', second);
+  f.advance(1);
+  publishQuota(f);
+  await f.tick();
+  assert.deepEqual(f.calls.map(call => call.model), [model]);
+  assert.deepEqual(f.events, ['restored']);
+  assert.deepEqual(f.health.snapshot().map(row => row.model), [second]);
+});
+
+for (const start of [initial - 1, initial, initial + minute - 1]) {
+  test(`后台额度：迟到查询起点 ${start - initial}ms 只申请新读数，不发题`, async t => {
+    const reads = [];
+    const f = await fixture(t, {forecast:row => reads.push(row.id)});
+    f.fault('quota', model, initial + minute);
+    f.advance(minute + 1);
+    publishQuota(f, start);
+    await f.tick();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.budget.status().lastDay, 0);
+    assert.deepEqual(reads, ['alpha']);
+    f.advance(1);
+    publishQuota(f);
+    await f.tick();
+    assert.deepEqual(f.events, ['restored']);
+  });
+}
+
+for (const change of ['reading', 'fault', 'peer', 'consent', 'disabled']) {
+  test(`后台额度：等待授权期间 ${change} 变化不沿用旧许可`, { timeout:5000 }, async t => {
+    const entered = Promise.withResolvers(), auth = Promise.withResolvers();
+    const f = await fixture(t, {authorized() { entered.resolve(); return auth.promise; }});
+    f.fault('quota');
+    f.advance(2);
+    publishQuota(f);
+    const pending = f.tick();
+    await entered.promise;
+    try {
+      if (change === 'reading') publishQuota(f);
+      if (change === 'fault') {
+        const real = f.health.beginTrial('alpha', model);
+        assert.ok(real.beforeSend());
+        assert.ok(real(null, true));
+        f.fault('quota');
+        f.advance(1);
+        publishQuota(f);
+      }
+      if (change === 'peer') f.fault('rate', model, f.now(), 'beta');
+      if (change === 'consent') f.budget.setEnabled(false);
+      if (change === 'disabled') f.row.enabled = false;
+    } finally { auth.resolve(true); }
+    await pending;
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.budget.status().lastDay, 0);
+    assert.ok(f.health.snapshot().some(row => row.reason === 'quota' && !row.probing));
+  });
+}
+
+test('后台额度答错：同一读数只用一次，刷新后独立退避不挡真实试行', async t => {
+  const reads = [];
+  const f = await fixture(t, {forecast:row => reads.push(row.id), reply(res, body) { answer(res, body.model, '4'); }});
+  f.fault('quota');
+  f.advance(1);
+  publishQuota(f);
+  await f.tick();
+  f.advance(minute);
+  await f.tick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.budget.status().lastDay, 1);
+  assert.deepEqual(reads, ['alpha']);
+  publishQuota(f);
+  await f.tick();
+  assert.equal(f.calls.length, 2);
+  f.advance(minute);
+  publishQuota(f);
+  await f.tick();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.budget.status().lastDay, 2);
+  const [row] = healthStore(f.root).read();
+  assert.equal(row.count, 1);
+  assert.equal(row.until, initial);
+  assert.equal('idleQuota' in f.health.readSnapshot().faults[0], false);
+  const real = f.health.beginTrial('alpha', model);
+  assert.ok(real.beforeSend());
+  assert.ok(real(null, true));
+});
+
+test('后台额度试题在途收到新的耗尽读数，原成功不得清除故障', async t => {
+  const f = await fixture(t, {reply(res, body) {
+    f.advance(1);
+    publishQuota(f, f.now(), true);
+    answer(res, body.model);
+  }});
+  f.fault('quota');
+  f.advance(1);
+  publishQuota(f);
+  await f.tick();
+  assert.deepEqual(f.events, ['unconfirmed']);
+  assert.deepEqual(f.health.snapshot().map(row => [row.reason, row.probing]), [['quota', false]]);
+  assert.equal(f.budget.status().lastDay, 1);
+});
+
+for (const mode of ['truncated', 'revoked', 'rate', 'billing']) {
+  test(`后台额度复测 ${mode}：不清原故障，不重发，不退还已发预算`, async t => {
+    const f = await fixture(t, {reply(res, body) {
+      if (mode === 'truncated') {
+        res.writeHead(200, {'content-type':'application/json'});
+        return res.end('{"status":"completed",');
+      }
+      if (mode === 'revoked') {
+        f.budget.setEnabled(false);
+        return answer(res, body.model);
+      }
+      res.writeHead(429, {'content-type':'application/json', 'retry-after':'700'});
+      res.end(JSON.stringify({error:{code:mode === 'rate' ? 'rate_limit_exceeded' : 'insufficient_quota'}}));
+    }});
+    f.fault('quota');
+    f.advance(1);
+    publishQuota(f);
+    await f.tick();
+    assert.deepEqual(f.events, ['unconfirmed']);
+    assert.ok(f.health.snapshot().some(row => row.reason === 'quota' && !row.probing));
+    if (mode === 'rate') assert.equal(f.health.snapshot().find(row => row.reason === 'rate').until, f.now()+700_000);
+    if (mode === 'billing') assert.ok(f.health.snapshot().some(row => row.shared && row.until === null));
+    f.advance(minute);
+    f.budget.setEnabled(true);
+    if (mode === 'rate' || mode === 'billing') publishQuota(f);
+    await f.tick();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.budget.status().lastDay, 1);
+  });
+}
+
+test('后台额度：撤销后仍能无生成地重新核验官方额度', async t => {
+  const reads = [];
+  const f = await fixture(t, {forecast:row => reads.push(row.id)});
+  f.budget.setEnabled(false);
+  f.fault('quota');
+  f.advance(1);
+  await f.tick();
+  assert.deepEqual(reads, ['alpha']);
+  publishQuota(f);
+  await f.tick();
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.budget.status().lastDay, 0);
+});
+
+test('后台额度：混合故障不能发题，但无读数时仍须触发官方复核', async t => {
+  const reads = [];
+  const f = await fixture(t, {forecast:row => reads.push(row.id)});
+  f.fault('quota');
+  f.fault('temporary', null);
+  f.advance(1);
+  await f.tick();
+  assert.deepEqual(reads, ['alpha']);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.budget.status().lastDay, 0);
+});
 
 test('one idle check per round, exact model and answer, fair rotation and bounded retry', async t => {
   const f = await fixture(t, { reply(res, body, n) {

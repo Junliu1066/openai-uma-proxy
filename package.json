@@ -1,7 +1,7 @@
 {
   "name": "codex-gateway-unified",
   "private": true,
-  "version": "2026.12.16-rc.1",
+  "version": "2026.12.19-rc.1",
   "type": "module",
   "engines": { "node": ">=24.2" },
   "scripts": {

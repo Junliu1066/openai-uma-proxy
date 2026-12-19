@@ -39,8 +39,8 @@ function passed(result, model) {
 }
 
 // The resident's idle checks and real requests share the same transient lease.
-// A due rate/quota gate is not permission to generate a synthetic request.
-async function checkIdle(fault, context) {
+// Only an independently re-read quota can request an original-account trial.
+async function checkIdle(fault, context, quotaProof) {
   const { resident, health, current, revision, modelRecovery, probe, signal } = context;
   const { id, owner } = fault;
   const model = fault.model ?? resident.connectionModel;
@@ -64,7 +64,8 @@ async function checkIdle(fault, context) {
       !resident.eligible(id) || !resident.budget.status().available) {
     return false;
   }
-  const finish = health.beginTransientTrial(id, model, owner, { scopeQuota: true, background: true });
+  const finish = fault.reason === 'quota' ? health.beginIdleQuotaTrial(id, model, quotaProof) :
+    health.beginTransientTrial(id, model, owner, { scopeQuota: true, background: true });
   if (!finish) {
     return false;
   }
@@ -72,15 +73,16 @@ async function checkIdle(fault, context) {
   try {
     result = await probe({
       id, model, input: question, signal,
+      leaseCurrent: () => unchanged() && finish.current(),
       beforeSend(candidate) {
-        if (sent || candidate.id !== id || candidate.port !== port || !unchanged()) {
+        if (sent || candidate.id !== id || candidate.port !== port || !unchanged() || !resident.budget.status().enabled) {
           return false;
         }
         sent = finish.beforeSend();
         return sent;
       },
     });
-    success = sent && passed(result, model) && unchanged();
+    success = sent && passed(result, model) && unchanged() && resident.budget.status().enabled;
   } finally {
     restored = finish(result?.recordedFailure ? null : result?.failure ?? null, success);
   }
@@ -170,12 +172,27 @@ export function startRecovery({
   }
 
   async function round() {
-    if (signal.aborted || (!cfg && !idle) || (idle && !idle.budget.status().available)) {
-      return;
-    }
+    if (signal.aborted || (!cfg && !idle)) return;
     const { faults, storageOK } = health.readSnapshot({ scopeQuota: Boolean(idle) });
-    if (!storageOK || (idle && faults.some(blocksDomain))) {
-      return;
+    if (!storageOK) return;
+    if (idle) {
+      const limits = faults.filter(blocksDomain);
+      if (limits.length) {
+        const [fault] = limits;
+        if (limits.length === 1 && fault.reason === 'quota' && !fault.shared && recoveryPhase(fault, now()) === 'due') {
+          // Pin both revisions before the asynchronous credential check.
+          const proof = health.idleQuotaCandidate(fault.id, idle.connectionModel);
+          if (!proof) {
+            // The normal reader enforces sampling intervals and Retry-After. A
+            // veto on generation must not disable official-only reconciliation.
+            idle.requestReading?.(fault.id, fault.owner);
+          } else if (proof.owner === fault.owner && idle.budget.status().available) {
+            await checkIdle(fault, { resident, health, current, revision, modelRecovery, probe, signal }, proof);
+          }
+        }
+        return;
+      }
+      if (!idle.budget.status().available) return;
     }
     for (let i = 0; i < faults.length && !signal.aborted; i++) {
       const f = faults[cursor % faults.length];
