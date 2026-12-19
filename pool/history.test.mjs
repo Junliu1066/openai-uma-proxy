@@ -79,6 +79,29 @@ test('按服务端自然日处理窗口；累计保留维度，最近十条倒�
   await assert.rejects(history.query({ range: 'bogus' }), /时间窗口/);
 });
 
+test('重复查询隔离调用者修改，且本地和其他连接提交后立即可见', async t => {
+  const { history, root } = fixture(t);
+  const filters = { group: '研发' };
+  const row = { ...base(), ...filters };
+  assert.ok(history.record(row));
+  const first = await history.query(filters);
+  first.summary.requests = 999;
+  first.recent.length = 0;
+  const repeat = await history.query(filters);
+  assert.equal(repeat.summary.requests, 1);
+  assert.equal(repeat.recent.length, 1);
+  assert.ok(history.record(row));
+  assert.equal((await history.query(filters)).summary.requests, 2);
+
+  const writer = createHistory(root);
+  t.after(() => writer.close());
+  assert.ok(writer.record(row));
+  await writer.query();
+  assert.equal((await history.query(filters)).summary.requests, 3);
+  assert.equal((await history.query({ model: '研发' })).summary.requests, 0);
+  assert.equal((await history.query({ ...filters, grain: 'day' })).window.grain, 'day');
+});
+
 test('关闭排空后重开；持久化分组名称快照，不存额外字段或正文', async t => {
   const { history, root } = fixture(t);
   mkdirSync(root, { mode: 0o700 });
@@ -219,4 +242,29 @@ test('旧历史保留，新增任务列不回填，拒绝原始标识和任意�
   assert.equal(recent[1].cachedTokens,0);
   assert.equal(recent[0].task,null);
   assert.equal(recent[0].routeReason,null);
+});
+
+test('历史保留续接拒绝的具体原因，不收录未识别的诊断文本', async t => {
+  const { history } = fixture(t);
+  const reasons = ['reply/owner_legacy','tool/owner_missing','owner_ambiguous','owner_changed','owner_unavailable','missing_parent','private-text'];
+  for (const [index, routeReason] of reasons.entries()) history.record({ ...base(), at: Date.now() + index, success: false, routeReason });
+  const { recent } = await history.query();
+  assert.deepEqual(recent.map(row => row.routeReason).reverse(), [...reasons.slice(0,-1), null]);
+});
+
+test('未知结果保留请求和实测用量，不计成功、失败或成功率分母', async t => {
+  const { history } = fixture(t);
+  const unknown = { ...base(), success: null, errorType: 'completion_unknown', outputTokens: 7 };
+  assert.equal(history.record(unknown), true);
+  const first = await history.query();
+  assert.equal(first.summary.successRate, null);
+  assert.equal(first.summary.outputTokens, 7);
+  assert.equal(first.recent[0].success, null);
+  assert.equal(history.record(base()), true);
+  assert.equal(history.record({ ...base(), success: false, errorType: 'http_500' }), true);
+  const data = await history.query();
+  for (const row of [data.summary, data.platforms[0], data.models[0]]) {
+    assert.deepEqual([row.requests, row.successes, row.failures, row.unknown, row.successRate], [3,1,1,1,0.5]);
+  }
+  assert.equal(data.trend.reduce((sum, r) => sum + r.unknown, 0), 1);
 });

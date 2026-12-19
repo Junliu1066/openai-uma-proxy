@@ -6,9 +6,12 @@ import { join } from 'node:path';
 // stealing: another process/restart must not treat an unrecorded failure as healthy.
 export const healthStore = root => privateStore(root, 'routing-health', 'faults.json');
 export const policyStore = root => privateStore(root, 'routing-policy', 'budget.json');
+export const recoveryStore = root => privateStore(root, 'routing-recovery', 'budget.json');
 export const tagStore = root => privateStore(root, 'routing-tags', 'daily.json');
 export const quotaStore = root => privateStore(root, 'routing-quota', 'availability.json');
+export const quotaRetryStore = root => privateStore(root, 'routing-quota-retry', 'deadlines.json');
 export const teamFastStore = root => privateStore(root, 'team-fast', 'accounts.json');
+export const teamBenchmarkStore = root => privateStore(root, 'team-benchmark', 'progress.json');
 function privateStore(root, namespace, filename) {
   const dir = join(root, namespace);
   const state = join(dir, filename);

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAdminService } from './service.mjs';
 import { workspaceChoice } from './workspaces.mjs';
+import { createHealth } from '../pool/health.mjs';
 
 const action = { action: 'reauthorize', ids: ['alpha'] };
 const save = (path, value) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
@@ -70,7 +71,7 @@ async function fixture(t, verify) {
     assert.equal(existsSync(lock), false);
     return state.logins[0];
   }
-  return { service, finish, original, staged, before, lock, requests, children, browsers, catalog, row };
+  return { root, service, finish, original, staged, before, lock, requests, children, browsers, catalog, row };
 }
 
 for (const browser of ['default', 'chrome', 'incognito']) {
@@ -81,6 +82,35 @@ for (const browser of ['default', 'chrome', 'incognito']) {
     assert.deepEqual(f.browsers, [browser]);
   });
 }
+
+test('管理台切换工作区遇未确认限流时返回冲突，不启动授权、不覆盖原记录', async t => {
+  const f = await fixture(t, (record, env, target) => workspaceChoice(record, env, target, async () => ({
+    accounts: [{ account: { account_id: 'team2', plan_type: 'team' } }],
+  })));
+  const health = createHealth({ root: f.root });
+  health.recordFailure('alpha', 'model', { reason: 'rate', until: Date.now() - 1 });
+  const result = await f.service.action({ action: 'workspace-list', id: 'alpha' });
+  assert.equal(result.status, 'preview');
+  assert.equal(result.choices[0].needsLogin, true);
+  await assert.rejects(f.service.action({ action: 'workspace-switch', id: 'alpha', workspaceId: 'team2' }),
+    { status: 409, code: 'unresolved_limit' });
+  assert.equal(f.children.length, 0);
+  assert.equal(existsSync(f.lock), false);
+  assert.equal(readFileSync(f.original, 'utf8'), f.before);
+  assert.equal(health.snapshot()[0].reason, 'rate');
+});
+
+test('工作区阻断标记异常时重新授权不发布新凭证，保留原记录与停用意图', async t => {
+  const f = await fixture(t);
+  await f.service.action(action);
+  save(f.staged, credential('new'));
+  mkdirSync(join(f.root, 'accounts', 'alpha', 'workspace-blocked'), { mode: 0o700 });
+  const result = await f.finish();
+  assert.equal(result.phase, 'failed');
+  assert.match(result.message, /已保留原授权记录/);
+  assert.equal(readFileSync(f.original, 'utf8'), f.before);
+  assert.equal(JSON.parse(readFileSync(f.catalog, 'utf8'))[0].enabled, false);
+});
 
 test('重新授权拒绝无效浏览器和额外字段，其他严格操作不接受 browser', async t => {
   const f = await fixture(t);

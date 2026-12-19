@@ -41,6 +41,7 @@ if (!process.versions.electron) {
   const {gateway}=await import('../pool/gateway.mjs');
   const records=[];
   const proxy=gateway({root:process.cwd(),persistBindings:true,
+    identity:id=>id==='local'?'a'.repeat(64):null,
     accounts:()=>[{id:'local',enabled:true,port:server.address().port}],
     backendKey:()=>'synthetic',poolAuthorize:k=>k==='synthetic',onRequest:r=>records.push(r),
     qualityConfig:null,recoveryConfig:{enabled:false}});

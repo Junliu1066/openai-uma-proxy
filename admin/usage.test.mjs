@@ -88,7 +88,9 @@ test('fails closed when the proxy is disabled', async () => {
   assert.equal(await systemProxy(run), null);
 });
 
-function fakeCurl({ status = 200, body = '{}', stderr = '', exitCode = status >= 100 ? 0 : 1 } = {}) {
+function fakeCurl({
+  status = 200, body = '{}', stderr = '', exitCode = status >= 100 ? 0 : 1, retryAfter = '',
+} = {}) {
   const calls = [];
   const configs = [];
   const run = (command, args) => {
@@ -104,7 +106,9 @@ function fakeCurl({ status = 200, body = '{}', stderr = '', exitCode = status >=
         configs.push(String(config));
         setImmediate(() => {
           if (stderr) child.stderr.emit('data', stderr);
-          child.stdout.emit('data', `${body}__uma_status__${status}|200|0.001|0.000|0.000|12.000`);
+          const hint = config.includes('%header{retry-after}') ? `|${retryAfter}` : '';
+          const timing = '|200|0.001|0.000|0.000|12.000';
+          child.stdout.emit('data', `${body}__uma_status__${status}${timing}${hint}`);
           child.emit('close', exitCode);
         });
       },
@@ -157,6 +161,26 @@ test('unbound pool quota stops before reading credentials or resolving any proxy
     }
   }
   assert.equal(run.mock.callCount(), 0);
+});
+
+test('quota Retry-After only exposes validated 429/503 deadlines, never header text', async () => {
+  const time = 1_800_000_000_000;
+  const until = time + 3600_000;
+  for (const [status, retryAfter, expected] of [
+    [429, '3600', until], [503, new Date(until).toUTCString(), until],
+    [429, '3600|private', undefined], [503, 'private', undefined], [500, '3600', undefined],
+  ]) {
+    const { run, configs } = fakeCurl({ status, retryAfter, body: 'private' });
+    const options = { token: 'fixture', now: () => time };
+    await assert.rejects(requestJson('/usage', options, run), error => {
+      assert.equal(error.status, status);
+      assert.equal(error.retryAt, expected);
+      assert.doesNotMatch(JSON.stringify(error) + error.message, /private|GMT/);
+      return true;
+    });
+    assert.match(configs[0], /%header\{retry-after\}/);
+    assert.doesNotMatch(configs[0], /header_json|dump-header/);
+  }
 });
 
 test('reports an auth failure without echoing the response body', async () => {

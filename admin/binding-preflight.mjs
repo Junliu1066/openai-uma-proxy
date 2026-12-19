@@ -21,9 +21,9 @@ function privateDirectory(root) {
 
 const hash = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value);
 const alias = value => typeof value === 'string' && value.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/.test(value);
-function category({ kind, key, task, account, owner }) {
+function category({ kind, key, task, account, owner }, hasOwner) {
   if (!hash(key)) return 'invalid';
-  if (kind === 'link' && task === '' && account === '' && owner === null) return 'ambiguous';
+  if ((kind === 'link' || (kind === 'response' && hasOwner)) && task === '' && account === '' && owner === null) return 'ambiguous';
   if (kind === 'task' ? task !== key : !(hash(task) || (kind === 'response' && task === ''))) return 'invalid';
   const missing = owner === null || owner === '';
   if (!alias(account) && !(missing && kind === 'link' && account === '')) return 'invalid';
@@ -57,7 +57,7 @@ export function bindingPreflight(root) {
     const rows = db.prepare(`SELECT kind, key, task, account, ${hasOwner ? 'owner' : 'NULL AS owner'} FROM main.bindings`);
     for (const row of rows.iterate()) {
       if (typeof row.kind !== 'string' || !Object.hasOwn(byKind, row.kind)) unknownKind++;
-      else byKind[row.kind][category(row)]++;
+      else byKind[row.kind][category(row,hasOwner)]++;
     }
     return { status: 'inspected', hasOwnerColumn: hasOwner, byKind, unknownKind };
   } finally { db.close(); }

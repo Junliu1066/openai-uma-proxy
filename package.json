@@ -1,0 +1,16 @@
+{
+  "name": "codex-gateway-unified",
+  "private": true,
+  "version": "2026.12.19-rc.1",
+  "type": "module",
+  "engines": { "node": ">=24.2" },
+  "scripts": {
+    "test": "node checks/verify.mjs all",
+    "test:offline": "node checks/verify.mjs offline",
+    "test:sync": "node --test --test-concurrency=1 admin/quota-sync.test.mjs admin/refresh-sync.test.mjs admin/integration.test.mjs pool/quota-scope.test.mjs pool/quota-identity.test.mjs",
+    "test:upgrade": "node --test --test-concurrency=1 checks/*.test.mjs pool/quota-scope.test.mjs pool/quota-identity.test.mjs pool/tool-history-continuation.test.mjs pool/chat-resume.test.mjs admin/quality-route.test.mjs admin/quality.test.mjs admin/quota-sync.test.mjs admin/refresh-sync.test.mjs admin/integration.test.mjs",
+    "version:check": "node checks/release.mjs check",
+    "version:manifest": "node checks/release.mjs manifest",
+    "version:compare": "node checks/release.mjs compare"
+  }
+}

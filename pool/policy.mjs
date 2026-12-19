@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { validId } from './accounts.mjs';
+import { validId } from './account-catalog.mjs';
 import { policyStore } from './health-store.mjs';
 
 const positive = value => Number.isSafeInteger(value) && value > 0;

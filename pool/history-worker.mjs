@@ -2,8 +2,9 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { privateFile, securePaths } from './private-db.mjs';
+import { gapJournal } from './history-gaps.mjs';
 import { initializeQuota, insertQuota, markQuotaGap, readQuotaCycles } from './quota-cycles.mjs';
-import { readGroups } from '../admin/groups.mjs';
+import { readGroups } from './groups-catalog.mjs';
 
 const { standardShortUsdPerMillion: rates } = JSON.parse(readFileSync(new URL('./token-rates.json', import.meta.url), 'utf8'));
 function estimateUsd(platform, model, input, cached, output) {
@@ -75,14 +76,20 @@ function timeWindow({ range = 'today', grain = 'hour' }) {
   return { start: +start, end: +end, range, grain, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
 }
 const speed = 'success=1 AND outputTokens IS NOT NULL AND outputMs>0';
-const cache = 'inputTokens IS NOT NULL AND cachedTokens IS NOT NULL';
-const countFields = { usage: 'inputTokens + outputTokens', input: 'inputTokens', output: 'outputTokens', cached: 'cachedTokens', reasoning: 'reasoningTokens', cacheHit: `CASE WHEN ${cache} THEN 1 END`, tps: `CASE WHEN ${speed} THEN 1 END`, ttft: 'ttftMs', duration: 'durationMs' };
+// Validate historical rows on read as well as new writes. Keep independent
+// counters when possible, but only paired samples contribute to the ratio.
+const cache = 'inputTokens > 0 AND cachedTokens BETWEEN 0 AND inputTokens';
+const cached = 'CASE WHEN cachedTokens>=0 AND (inputTokens IS NULL OR cachedTokens<=inputTokens) THEN cachedTokens END';
+const reasoning = 'CASE WHEN reasoningTokens>=0 AND (outputTokens IS NULL OR reasoningTokens<=outputTokens) THEN reasoningTokens END';
+const displayColumns = fields.map(key => key === 'cachedTokens' ? `${cached} AS cachedTokens` :
+  key === 'reasoningTokens' ? `${reasoning} AS reasoningTokens` : `"${key}"`).join(',');
+const countFields = { usage: 'inputTokens + outputTokens', input: 'inputTokens', output: 'outputTokens', cached, reasoning, cacheHit: `CASE WHEN ${cache} THEN 1 END`, tps: `CASE WHEN ${speed} THEN 1 END`, ttft: 'ttftMs', duration: 'durationMs' };
 const aggregate = `COUNT(*) requests, COUNT(*) FILTER (WHERE success=1) successes,
   COUNT(*) FILTER (WHERE success=0 AND errorType IS NOT 'completion_unknown') failures,
   COUNT(*) FILTER (WHERE errorType='completion_unknown') unknown,
   AVG(success) FILTER (WHERE errorType IS NOT 'completion_unknown') successRate,
   SUM(inputTokens) inputTokens, SUM(outputTokens) outputTokens, SUM(inputTokens+outputTokens) totalTokens,
-  SUM(cachedTokens) cachedTokens, SUM(reasoningTokens) reasoningTokens,
+  SUM(${cached}) cachedTokens, SUM(${reasoning}) reasoningTokens,
   1.0 * SUM(cachedTokens) FILTER (WHERE ${cache}) / SUM(inputTokens) FILTER (WHERE ${cache}) cacheHitRate,
   1000.0 * SUM(outputTokens) FILTER (WHERE ${speed}) / SUM(outputMs) FILTER (WHERE ${speed}) tps,
   AVG(ttftMs) avgTtftMs, AVG(durationMs) avgDurationMs,
@@ -95,8 +102,28 @@ function metrics(row) {
   }
   return row;
 }
+// The worker serializes requests; postMessage clones the snapshot for each caller.
+// data_version changes on other connections' commits, total_changes on our own writes.
+let lastQuery;
 function query(filters) {
   const window = timeWindow(filters);
+  const { data_version } = db.prepare('PRAGMA data_version').get();
+  const { writes } = db.prepare('SELECT total_changes() AS writes').get();
+  const key = JSON.stringify([window, filters, data_version, writes]);
+  if (lastQuery?.key === key) return lastQuery.result;
+
+  lastQuery = undefined;
+  const result = aggregateHistory(filters, window);
+  // Avoid retaining unusually high-cardinality reports between requests.
+  const rows = result.modelTrend.length + result.models.length + result.platforms.length +
+    result.options.models.length + result.options.groups.length + result.options.platforms.length;
+  if (rows <= 4096 && db.prepare('PRAGMA data_version').get().data_version === data_version) {
+    lastQuery = { key, result };
+  }
+  return result;
+}
+
+function aggregateHistory(filters, window) {
   const keys = ['platform', 'group', 'model'].filter(key => filters[key] != null);
   const where = ['1', ...keys.map(key => `"${key}"=?`)].join(' AND ');
   const args = keys.map(key => filters[key]);
@@ -114,13 +141,14 @@ function query(filters) {
       allTime: metrics(db.prepare(`SELECT ${aggregate}${costColumns} FROM requests WHERE ${where}`).get(...args)),
       platforms: grouped('platform', 'requests DESC,platform'), models: grouped('model', 'requests DESC,model', costColumns),
       trend: grouped(`${bucket} AS at`, '1'), modelTrend: grouped(`${bucket} AS at,model`, '1,2'),
-      recent: db.prepare(`SELECT ${columns}, CASE WHEN ${speed} THEN 1000.0 * outputTokens / outputMs END tps ${period} ORDER BY at DESC,rowid DESC LIMIT 10`).all(...bounds).map(row => ({ ...row, success: row.errorType === 'completion_unknown' ? null : !!row.success, retried: !!row.retried })),
+      recent: db.prepare(`SELECT ${displayColumns}, CASE WHEN ${speed} THEN 1000.0 * outputTokens / outputMs END tps ${period} ORDER BY at DESC,rowid DESC LIMIT 10`).all(...bounds).map(row => ({ ...row, success: row.errorType === 'completion_unknown' ? null : !!row.success, retried: !!row.retried })),
     };
     db.exec('COMMIT');
     return result;
   } catch (e) { db.exec('ROLLBACK'); throw e; }
 }
 let hasBuckets = false;
+const journal = gapJournal(root, DatabaseSync);
 const pendingGaps = new Map();
 function persistGap() {
   if (!pendingGaps.size) return;
@@ -137,8 +165,14 @@ parentPort.on('message', ({ id, kind, row, filters }) => {
   }
   if (kind === 'close') {
     try {
-      // A failed/unsupported open must remain a no-op on close. Gap persistence is best effort.
-      if (db) { try { persistGap(); } catch { /* Database may still be unavailable. */ } db.close(); }
+      if (db) {
+        try { persistGap(); } catch { /* Fall back to the separate gap journal below. */ }
+        finally { db.close(); }
+      }
+      if (supported && pendingGaps.size) {
+        try { journal.save(pendingGaps); }
+        catch { parentPort.postMessage({id, result:{incomplete:true}}); return; }
+      }
       parentPort.postMessage({ id });
     }
     catch { parentPort.postMessage({ id, error: unavailable }); }
@@ -149,7 +183,8 @@ parentPort.on('message', ({ id, kind, row, filters }) => {
     if (!supported) throw new Error(support);
     open();
     persistGap();
-    if (kind === 'gap') return;
+    if (kind === 'gap') { parentPort.postMessage({id}); return; }
+    if (kind === 'quota-read') journal.recover(db);
     if (kind === 'record') { record(row); parentPort.postMessage({ id }); return; }
     if (kind === 'quota-write' || kind === 'quota-read') {
       initializeQuota(db);
@@ -166,6 +201,12 @@ parentPort.on('message', ({ id, kind, row, filters }) => {
     parentPort.postMessage({ id, result: query(filters) });
   } catch (error) {
     if (kind === 'record') markQuotaGap(pendingGaps, row);
+    if (kind === 'quota-write') {
+      for (const sample of row) markQuotaGap(pendingGaps, {account:sample.account, owner:sample.owner, at:sample.start, durationMs:sample.at-sample.start});
+    }
+    if (supported && pendingGaps.size) {
+      try { journal.save(pendingGaps); } catch { /* Keep pending until the next write or close. */ }
+    }
     // Do not surface paths, malformed JSON, SQL diagnostics or caller-supplied text.
     parentPort.postMessage({ id, error: !supported ? support : error.message === '无效的统计时间窗口。' ? error.message : unavailable });
   }

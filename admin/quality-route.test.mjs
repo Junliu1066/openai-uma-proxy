@@ -5,6 +5,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { installFixtureIdentity } from '../pool/workspace-fixture.mjs';
+import { routingIdentity } from '../pool/account-identity.mjs';
 import { createAdminServer } from './server.mjs';
 import { createAdminService } from './service.mjs';
 import { servePoolStatus } from './pool-status.mjs';
@@ -19,6 +21,7 @@ for (const limitedPath of ['/v1/models', '/v1/responses', null]) {
     const dir = join(root,'accounts',id);
     await mkdir(dir,{recursive:true, mode:0o700});
     t.after(() => rm(root,{recursive:true,force:true}));
+    installFixtureIdentity(root,id);
     const previous = JSON.stringify({at:1,grade:'通过',first:{text:'21'},second:{text:'ok'}});
     for (const kind of ['status','result']) await writeFile(join(dir,`quality-${kind}.json`), previous);
     const status = await servePoolStatus(root, () => ({faults:[],running:[id],storageOK:true}));
@@ -26,7 +29,7 @@ for (const limitedPath of ['/v1/models', '/v1/responses', null]) {
     const calls = [];
     const resident = createServer((req,res) => {
       const key = req.headers.authorization?.slice(7) ?? '';
-      if (lookupProbe(root,key,req.url,Date.now()) !== id) return res.writeHead(401).end();
+      if (lookupProbe(root,key,req.url,Date.now(),(account,owner)=>owner && owner===routingIdentity(root,account)) !== id) return res.writeHead(401).end();
       calls.push(req.url);
       if (req.url === limitedPath) return res.writeHead(429, {'content-type':'application/json','retry-after':retryHint})
         .end(JSON.stringify({error:{code:'upstream_domain_limit',message:'synthetic-private-marker'}}));

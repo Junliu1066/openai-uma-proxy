@@ -14,6 +14,7 @@ export function messagesObserver(state, streaming, now, safeModel, onFailure, on
   }
   const counters = {};
   let started = false, output = false, stopped = false;
+  let nextBlock = 0, blockOpen = false;
   function usage(raw) {
     if (!raw) return;
     for (const key of ['input_tokens','cache_read_input_tokens','cache_creation_input_tokens','output_tokens']) {
@@ -47,11 +48,21 @@ export function messagesObserver(state, streaming, now, safeModel, onFailure, on
         if (!streaming) { reason(msg.stop_reason); state.completed = stopped; output = msg.content.some(useful); }
       } else if (kind !== 'ping') {
         if (!started) { state.unconfirmed = true; return; }
-        if (kind === 'content_block_start' || kind === 'content_block_delta') {
-          if (kind === 'content_block_start') collect(obj.content_block);
-          if (useful(obj.content_block ?? obj.delta)) { output = true; state.first ??= now(); }
-        } else if (kind === 'message_delta') { reason(obj.delta?.stop_reason); usage(obj.usage); }
-        else if (kind === 'message_stop') { state.completed = stopped; state.terminal ??= now(); }
+        if (kind === 'content_block_start' || kind === 'content_block_delta' || kind === 'content_block_stop') {
+          const opening = kind === 'content_block_start';
+          if (stopped || obj.index !== nextBlock || opening === blockOpen) { state.unconfirmed = true; return; }
+          if (kind === 'content_block_stop') { blockOpen = false; nextBlock++; return; }
+          const block = opening ? obj.content_block : obj.delta;
+          if (!text(block?.type)) { state.unconfirmed = true; return; }
+          if (opening) { blockOpen = true; collect(block); }
+          if (useful(block)) { output = true; state.first ??= now(); }
+        } else if (kind === 'message_delta') {
+          if (blockOpen || stopped) state.unconfirmed = true;
+          reason(obj.delta?.stop_reason); usage(obj.usage);
+        } else if (kind === 'message_stop') {
+          if (blockOpen || !stopped) state.unconfirmed = true;
+          state.completed = stopped && !blockOpen; state.terminal ??= now();
+        }
       }
       if (state.completed && toolStop && !state.error && !state.unconfirmed && tools.size) onTools?.(tools);
     },

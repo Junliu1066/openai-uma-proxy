@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { AdminError } from './service.mjs';
+import { AdminError } from '../runtime/error.mjs';
 
 function invalid(message) {
   throw new AdminError(400, 'invalid_credentials', message);
@@ -50,8 +50,9 @@ function entry(id, email, password, secret, used, prefix = '') {
 }
 
 const spaces = /[^\S\t\r\n]+/g;
+const dashes = /[-－—–―−]{2,}|[—–―−]/g;
 const separators = [
-  /[-－—–―−]{2,}|[—–―−]/g,
+  dashes,
   /[|｜]/g,
   /[,，]/g,
   /\t+/g,
@@ -59,6 +60,17 @@ const separators = [
 ];
 
 function parseLine(line, prefix) {
+  if (line.trimStart().startsWith('[')) {
+    const message = prefix + '请用一行 JSON 数组填写三个字符串：["邮箱","密码","2FA 密钥"]。';
+    let fields;
+    try { fields = JSON.parse(line); }
+    catch { invalid(message); }
+    if (!Array.isArray(fields) || fields.length !== 3 || fields.some(value => typeof value !== 'string')) {
+      invalid(message);
+    }
+    const [email, password, secret] = fields;
+    return { email, password, secret, prefix, explicit: true };
+  }
   const at = line.indexOf('@');
   if (at < 1) invalid(prefix + '未识别到邮箱。');
   const domainAndRest = line.slice(at + 1);
@@ -68,6 +80,11 @@ function parseLine(line, prefix) {
     const first = matches[0], last = matches.at(-1);
     const email = line.slice(0, at + 1 + first.index).trim();
     if (!/^[^\s@]+@[^\s@,，|｜]+$/.test(email)) continue;
+    // Equal legacy runs (e.g. ----) cannot distinguish a delimiter from
+    // --- plus a password dash on both sides. JSON preserves those exactly.
+    if (separator === dashes && (first[0] !== last[0] || first[0].length > 4)) {
+      invalid(prefix + '横线分隔不明确，请改用竖线或 JSON 数组保留密码首尾的横线。');
+    }
     if (separator === spaces && matches.length !== 2) {
       invalid(prefix + '空格分隔不明确，请改用竖线分隔三个字段。');
     }
@@ -93,7 +110,7 @@ function importRows(lines, rows, used) {
   for (const [index, line] of lines.split(/\r\n?|\n/).entries()) {
     if (!line.trim()) continue;
     const prefix = '第 ' + (index + 1) + ' 行：';
-    if (current && !line.includes('@')) {
+    if (current && !current.explicit && !line.includes('@') && !line.trimStart().startsWith('[')) {
       if (!/^[a-z2-7\s=]+$/i.test(line)) invalid(prefix + '无法识别账号或密钥续行。');
       current.secret += line;
       current.prefix = prefix;

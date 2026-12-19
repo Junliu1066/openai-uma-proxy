@@ -73,6 +73,17 @@ export function taskBindings(root) {
       if (!owner || !account) throw new TypeError('绑定必须具有可核验的账号身份');
       save(kind,key,task,account,owner);
     },
+    rememberResponse(key, task, account, owner) {
+      if (!key || !account || !owner) return;
+      atomic(() => {
+        const prior = this.get('response', key);
+        if (!prior) save('response', key, task, account, owner);
+        else if (prior.owner && (prior.account !== account || prior.owner !== owner || prior.task !== task)) {
+          // A colliding ID cannot be used as evidence of either conversation.
+          save('response', key, '', '', null);
+        }
+      });
+    },
     markAmbiguousLink(key) {
       if (key) save('link',key,'','',null);
     },

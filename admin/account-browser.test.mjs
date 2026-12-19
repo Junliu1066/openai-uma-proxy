@@ -41,3 +41,22 @@ test('duplicate opens share a launch and a changed binding cannot reopen',async(
   assert.equal((await open()).opened,false);
   assert.equal(count,1);
 });
+
+test('late results stay with their own login and a failed launch can be retried', async () => {
+  const row = {id:'alpha',environment:{proxyPort:17901}};
+  const old = {id:row.id,proxyPort:17901,url:'old',phase:'running'};
+  const current = {...old,url:'new'};
+  const first = Promise.withResolvers();
+  const pending = showLoginBrowser(old,'/',()=>[row],()=>({ready:first.promise}));
+  await Promise.resolve();
+  old.phase = 'failed';
+  old.url = null;
+  old.message = 'expired';
+  const retry = result => showLoginBrowser(current,'/',()=>[row],()=>({ready:Promise.resolve(result)}));
+  assert.equal((await retry({opened:false,message:'offline'})).opened,false);
+  first.resolve({opened:true});
+  await pending;
+  assert.equal(old.message,'expired');
+  assert.equal(current.message,'offline');
+  assert.equal((await retry({opened:true})).opened,true);
+});

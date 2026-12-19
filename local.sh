@@ -85,12 +85,17 @@ configure() {
   local state_dir=$1 port=$2 auth_dir=${3:-"$1/auth"} node_bin
   check_key "$state_dir/client.key" || fail '本地 Key 无效或文件权限不正确。'
   node_bin=$(command -v node) || fail '未找到 Node.js。'
-  /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:?}" "$node_bin" - "$auth_dir" "$port" "$clash_proxy" 3< "$state_dir/client.key" > "$temp/config.yaml" <<'JS'
+  # CLIProxyAPI 8.1.16 embedded catalogs plus the GPT-6.3 Astra entries from
+  # router-for-me/models@b30df53b3983d148b88c6cd3e35437ba1f5ea1ee.
+  local catalog="$root/catalogs/models.json" codex_catalog="$root/catalogs/codex_client_models.json"
+  [[ -f "$catalog" && -r "$catalog" && -f "$codex_catalog" && -r "$codex_catalog" ]] || fail '缺少随项目提供的反代模型目录。'
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:?}" "$node_bin" - "$auth_dir" "$port" "$clash_proxy" "$catalog" "$codex_catalog" 3< "$state_dir/client.key" > "$temp/config.yaml" <<'JS'
 const fs = require('node:fs');
-const [authDir, port, proxyURL] = process.argv.slice(2);
+const [authDir, port, proxyURL, catalog, codexCatalog] = process.argv.slice(2);
 const key = fs.readFileSync(3, 'utf8').trim();
 process.stdout.write(JSON.stringify({
   'config-version': 8,
+  models: {catalog, 'codex-catalog': codexCatalog},
   server: {host: '127.0.0.1', port: Number(port), discovery: {enabled: false}, 'kv-store': {disabled: true}},
   management: {'allow-remote': false, 'secret-key': '', 'disable-control-panel': true},
   access: {'api-keys': [key]},

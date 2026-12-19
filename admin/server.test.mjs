@@ -6,23 +6,45 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { routingIdentity } from '../pool/accounts.mjs';
 import { clientKey, inspectResponsesSse } from '../pool/gateway.mjs';
+import { createHealth } from '../pool/health.mjs';
 import { createAdminServer } from './server.mjs';
 import { createAdminService } from './service.mjs';
 import { faultSummary } from './web/dashboard.js';
 
 const backendKey = 'f'.repeat(64);
 const syntheticPrivateMarker = 'synthetic-private-marker';
-const sse = 'event: response.completed\r\ndata: {"type":"response.completed",\r\ndata: "response":{"output_text":"合成内容 synthetic-private-marker","usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6,"input_tokens_details":{"cached_tokens":0}}}}\r\n\r\n';
+const sse = 'event: response.completed\r\ndata: {"type":"response.completed",\r\ndata: "response":{"id":"resp_fixture","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"合成内容 synthetic-private-marker"}]}],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6,"input_tokens_details":{"cached_tokens":0}}}}\r\n\r\n';
 
 async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'uma-admin-test-'));
   const rows = [];
   const calls = [];
-  let authorized = false;
+  const authorized = new Set();
+  async function authorize(ids = rows.map(row => row.id)) {
+    for (const id of ids) {
+      assert.ok(rows.some(row => row.id === id));
+      const auth = join(root, 'accounts', id, 'auth');
+      await mkdir(auth, { recursive: true, mode: 0o700 });
+      const workspace = `workspace-${id}`;
+      const claims = { sub: `subject-${id}`, 'https://api.openai.com/auth': {
+        chatgpt_user_id: `user-${id}`, chatgpt_account_id: workspace, chatgpt_plan_type: 'team',
+      } };
+      await writeFile(join(auth, 'fixture.json'), JSON.stringify({
+        type: 'codex', account_id: workspace, plan_type: 'team', refresh_token: `fixture-${id}`,
+        access_token: `fixture.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.invalid`,
+      }), { mode: 0o600, flag: 'wx' });
+      authorized.add(id);
+    }
+  }
   let port;
   const upstreamBehavior = new Map();
-  t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  let admin;
+  t.after(async () => {
+    await admin?.close();
+    await rm(root, { recursive: true, force: true });
+  });
   async function reservePort() {
     for (port = 18890; port < 18910; port += 2) {
       const reserved = [];
@@ -41,11 +63,12 @@ async function fixture(t, options = {}) {
   }
   await reservePort();
   const service = createAdminService({
-    root, gatewayPort: 0, accounts: () => rows, checkAuthorized: () => authorized,
+    root, gatewayPort: 0, accounts: () => rows, checkAuthorized: id => authorized.has(id),
+    readQuota: async () => ({ planType: 'team', primary: { usedPercent: 10 } }),
     backendKey: () => backendKey,
     async changeAccounts(action, ids) {
       if (action === 'add') ids.forEach(id => rows.push({ id, port: port + rows.length, enabled: false, environment: { proxyPort: 17901 + rows.length, locale: 'en_US.UTF-8', timezone: 'UTC' } }));
-      else if (action === 'enable' && !authorized) return false;
+      else if (action === 'enable' && ids.some(id => !authorized.has(id))) return false;
       else rows.filter(row => ids.includes(row.id)).forEach(row => { row.enabled = action === 'enable'; });
       return true;
     },
@@ -73,12 +96,13 @@ async function fixture(t, options = {}) {
           res.end(JSON.stringify({ data: [{ id: options.catalogModel ?? 'fixture-model', secret: syntheticPrivateMarker }, { id: 'invalid\nmodel' }] }));
         } else if (upstreamBehavior.get(id) === 'recovered') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ model: 'fixture-model', status: 'completed', output: [
+          const model = options.recoveredModel ?? 'fixture-model';
+          res.end(JSON.stringify({ model, status: 'completed', output: [
             { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '5' }] },
           ] }));
         } else if (options.qualityReply) {
           const response = { model: options.qualityReply, status:'completed', output:[
-            {type:'message',role:'assistant',content:[{type:'output_text',text:'21'}]}]};
+            {type:'message',role:'assistant',content:[{type:'output_text',text:options.qualityText ?? '21'}]}]};
           res.writeHead(200, {'content-type':'text/event-stream'}).end('data: '+JSON.stringify({type:'response.completed',response})+'\n\n');
         } else if (upstreamBehavior.get(id) === 'interrupted') {
           res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -88,7 +112,9 @@ async function fixture(t, options = {}) {
           res.writeHead(502, { 'content-type': 'application/json', 'retry-after': '368' });
           res.end(JSON.stringify({ error: { code: 'server_is_overloaded', message: syntheticPrivateMarker } }));
         } else if (upstreamBehavior.has(id)) {
-          res.writeHead(upstreamBehavior.get(id), { 'retry-after': options.retryAfter ?? '15' }).end(syntheticPrivateMarker);
+          const status = upstreamBehavior.get(id);
+          if (status === 429 && options.onceLimited) upstreamBehavior.delete(id);
+          res.writeHead(status, { 'retry-after': options.retryAfter ?? '15' }).end(syntheticPrivateMarker);
         } else {
           res.writeHead(200, { 'content-type': 'text/event-stream' });
           res.write(Buffer.from(sse).subarray(0, 101));
@@ -103,14 +129,12 @@ async function fixture(t, options = {}) {
       };
       return child;
     },
-    openSafari: async () => true,
+    openDefaultBrowser: async () => true,
     ...options.serviceOptions,
   });
-  const admin = createAdminServer({ root, service, now: options.now });
+  admin = createAdminServer({ root, service, now: options.now });
   admin.server.listen(0, '127.0.0.1');
   await once(admin.server, 'listening');
-  // Register before returning so failed assertions still shut down loopback servers.
-  t.after(() => admin.close());
   const origin = new URL(admin.entryUrl).origin;
   const password = (await readFile(join(root, 'admin-password.txt'), 'utf8')).trim();
   function send(path, { method = 'GET', headers = {}, body, base = origin } = {}) {
@@ -138,15 +162,23 @@ async function fixture(t, options = {}) {
     assert.equal(res.status, 200);
     assert.match(res.headers['set-cookie'][0], /HttpOnly; SameSite=Strict/);
     const headers = { cookie: res.headers['set-cookie'][0].split(';')[0], 'x-csrf-token': res.json.csrf };
+    const versions = new Map();
     return {
       headers,
       state: () => send('/api/state', { headers }),
-      action: (action, ids = [], model) => send('/api/action', { method: 'POST', headers, body: { action, ids, model } }),
+      async action(action, ids = [], model) {
+        const key = ids[0] ?? '';
+        const mutatesKey = ['key-create', 'key-revoke'].includes(action);
+        const result = await send('/api/action', { method: 'POST', headers, body: { action, ids, model,
+          ...(mutatesKey && { expectedVersion: versions.get(key) ?? null }) } });
+        if (mutatesKey && result.status === 200) versions.set(key, result.json.details.keys?.[0]?.version ?? null);
+        return result;
+      },
       perform: body => send('/api/action', { method: 'POST', headers, body }),
     };
   }
-  return { root, origin, send, login, calls, admin,
-    authorize: () => { authorized = true; },
+  return { root, origin, send, login, calls, admin, service,
+    authorize,
     rejectUpstream: () => upstreamBehavior.set('alpha', 429),
     behavior: (id, behavior) => behavior == null ? upstreamBehavior.delete(id) : upstreamBehavior.set(id, behavior),
   };
@@ -156,7 +188,7 @@ async function started(t, options = {}) {
   const f = await fixture(t, options);
   const session = await f.login();
   assert.equal((await session.action('add', ['alpha', 'beta'])).status, 200);
-  f.authorize();
+  await f.authorize();
   assert.equal((await session.action('enable', ['alpha', 'beta'])).status, 200);
   assert.equal((await session.action('start', options.two ? ['alpha', 'beta'] : ['alpha'])).status, 200);
   assert.equal((await session.action('gateway-start')).status, 200);
@@ -243,6 +275,20 @@ test('rotates and revokes only the selected account Key with no plaintext at res
   assert.equal((await models(key2)).status, 401);
 });
 
+test('two stale browser actions cannot replace or revoke a key without its version', async t => {
+  const f = await started(t);
+  for (const ids of [[], ['alpha']]) {
+    const create = () => f.perform({ action: 'key-create', ids });
+    const both = await Promise.all([create(), create()]);
+    assert.deepEqual(both.map(r => r.status).sort(), [200, 409]);
+    const issued = both.find(r => r.status === 200).json.details.keys[0];
+    assert.equal((await create()).json.error.code, 'key_changed');
+    assert.equal((await f.perform({ action: 'key-revoke', ids })).status, 409);
+    assert.equal((await f.perform({ action: 'key-view', ids, expectedVersion: issued.version })).json.details.key, issued.key);
+    assert.equal((await f.perform({ action: 'key-revoke', ids, expectedVersion: issued.version })).status, 200);
+  }
+});
+
 test('keeps model checks read-only and stops managed listeners explicitly', async t => {
   const { action, state, calls } = await started(t);
   const result = await action('test', ['alpha'], 'fixture-model');
@@ -321,9 +367,10 @@ test('onboard automatically opens only the validated URL and reports a browser f
   assert.deepEqual(outputs, ['account-2']);
   assert.equal((await action('onboard', ['account-2'])).json.error.code, 'login_in_progress');
   assert.equal((await action('start', ['account-2'])).json.error.code, 'login_in_progress');
-  f.authorize();
+  await f.authorize(['account-2']);
   child.emit('exit', 0);
   const snapshot = await state();
+  assert.equal(snapshot.json.accounts[0].authorized, false);
   assert.deepEqual(snapshot.json.logins, [{ id: 'account-2', url: null, phase: 'done', message: '手动授权完成，账号已入池。' }]);
   assert.equal(snapshot.json.events[0].action, 'authorized');
   assert.ok(!snapshot.text.includes(fixtureOAuth));
@@ -336,7 +383,7 @@ test('browser selection and manual callback stay bound to one pending login', as
   child.stdin.on('data', data => writes.push(data.toString()));
   const f = await fixture(t, { serviceOptions: {
     startLogin() { queueMicrotask(() => child.stdout.write(fixtureOAuth + '\n')); return child; },
-    openSafari(url) { opened.push([url, 'Safari']); return true; },
+    openDefaultBrowser(url) { opened.push([url, 'default']); return true; },
     openBrowser(_, row, url) { opened.push([url, row.environment.proxyPort]); return { ready:Promise.resolve({opened:true}), closed:Promise.resolve() }; },
   } });
   const { action, perform, state } = await f.login();
@@ -344,10 +391,10 @@ test('browser selection and manual callback stay bound to one pending login', as
   const callback = 'http://localhost:1455/auth/callback?code=dummy%2Bcode&state=synthetic';
   const send = extra => perform({ action: 'login-callback', ids: ['alpha'], state: 'synthetic', callback, ...extra });
   try {
-    assert.deepEqual(opened, [[fixtureOAuth,'Safari']]);
+    assert.deepEqual(opened, [[fixtureOAuth,'default']]);
     assert.equal((await send({ action: 'login-private' })).status, 200);
     assert.equal((await send({ action: 'login-default' })).status, 200);
-    assert.deepEqual(opened, [[fixtureOAuth,'Safari'], [fixtureOAuth,17901], [fixtureOAuth,'Safari']]);
+    assert.deepEqual(opened, [[fixtureOAuth,'default'], [fixtureOAuth,17901], [fixtureOAuth,'default']]);
     assert.equal((await send({ ids: ['other'] })).status, 409);
     assert.equal((await send({ state: 'old' })).status, 409);
     for (const invalid of [callback.replace('localhost', 'example.invalid'), callback.replace('synthetic', 'old'),
@@ -363,7 +410,7 @@ test('browser selection and manual callback stay bound to one pending login', as
     assert.equal(waiting.json.logins[0].url, null);
     assert.equal(waiting.json.logins[0].phase, 'running');
     assert.ok(!waiting.text.includes('dummy'));
-    f.authorize();
+    await f.authorize();
   } finally { child.emit('exit', 0); }
   assert.equal((await state()).json.logins[0].phase, 'done');
   assert.equal((await send({})).status, 409);
@@ -395,7 +442,7 @@ test('login drains late diagnostics, hides credentials and clears errors on succ
   assert.match(failed.json.logins[0].message, /403/);
   assert.ok(!failed.text.includes('secret_value'));
   await action('authorize', ['alpha']);
-  f.authorize();
+  await f.authorize();
   child.emit('close', 0);
   assert.deepEqual((await state()).json.logins, [{ id: 'alpha', phase: 'done', url: null, message: '手动授权完成，账号已入池。' }]);
 });
@@ -419,7 +466,7 @@ test('onboard records failure without exposing untrusted process output or openi
   const result = await action('onboard', ['synthetic']);
   assert.deepEqual(result.json.details.logins, [{ id: 'synthetic', url: null, phase: 'failed', message: '授权程序已结束，未取得有效凭证。请在原账号重新授权。' }]);
   assert.deepEqual((await action('authorize', ['synthetic'])).json.details.logins, [{ id: 'synthetic', url: null, phase: 'failed', message: '授权程序已结束，未取得有效凭证。请在原账号重新授权。' }]);
-  f.authorize();
+  await f.authorize();
   assert.equal((await action('authorize', ['synthetic'])).json.details.alreadyAuthorized, true);
   assert.equal((await state()).json.accounts.length, 1);
   assert.deepEqual(opens, []);
@@ -449,8 +496,9 @@ test('dashboard protects history, validates filters and counts a retried model c
   }
   assert.equal((await query('')).json.summary.requests, 0);
   await f.perform({ action: 'set-failover', enabled: true });
-  f.rejectUpstream();
+  f.behavior('alpha', 'overload');
   assert.equal((await forward(f, await issuePoolKey(f))).text, sse);
+  assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'beta']);
   const response = await query('?range=7d&grain=day&model=fixture-model');
   assert.equal(response.status, 200);
   assert.equal(response.json.summary.requests, 1);
@@ -465,8 +513,8 @@ test('pool retry is off by default and only its Key can be rotated or revoked in
   const f = await started(t, { two: true });
   const key = await issuePoolKey(f);
   const fixed = (await f.action('key-create', ['alpha'])).json.details.keys[0].key;
-  f.rejectUpstream();
-  assert.equal((await forward(f, key)).status, 429);
+  f.behavior('alpha', 'overload');
+  assert.equal((await forward(f, key)).status, 502);
   assert.equal((await f.state()).json.failover, false);
   assert.deepEqual(f.calls.map(call => call.id), ['alpha']);
   const replacement = await issuePoolKey(f);
@@ -475,48 +523,74 @@ test('pool retry is off by default and only its Key can be rotated or revoked in
   assert.deepEqual((await f.state()).json.poolKey, { exists: true });
   await f.action('key-revoke', []);
   assert.equal((await forward(f, replacement)).status, 401);
-  assert.equal((await forward(f, fixed)).status, 429);
+  f.rejectUpstream();
+  const otherModel = { ...fixtureBody, model: 'other-model' };
+  assert.equal((await forward(f, fixed, { body: otherModel })).status, 429);
+  assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'beta', 'alpha']);
   assert.deepEqual((await f.state()).json.poolKey, { exists: false });
 });
 
 for (const [retryAfter, wait] of [['Tue, 14 Nov 2023 22:15:20 GMT', 120_000], ['invalid', 60_000], ['0', 0]]) {
   test(`fixed account 429 respects cooldown for ${retryAfter}`, async t => {
-    const now = 1_700_000_000_000;
+    let now = 1_700_000_000_000;
     const f = await started(t, { retryAfter, serviceOptions: { now: () => now } });
     const fixed = (await f.action('key-create', ['alpha'])).json.details.keys[0].key;
     f.rejectUpstream();
     assert.equal((await forward(f, fixed)).status, 429);
     assert.equal((await f.state()).json.accounts[0].stats.cooldownUntil, new Date(now + wait).toISOString());
     f.behavior('alpha', null);
+    if (wait) {
+      now += wait - 1;
+      assert.equal((await f.state()).json.accounts[0].state, 'cooldown');
+      assert.equal((await forward(f, fixed)).status, 429);
+      assert.equal(f.calls.length, 1);
+      now++;
+    }
+    assert.equal((await f.state()).json.accounts[0].state, 'recovering');
     assert.equal((await forward(f, fixed)).status, 200);
-    assert.equal((await f.state()).json.accounts[0].state, wait ? 'cooldown' : 'ready');
+    assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'alpha']);
+    assert.equal((await f.state()).json.accounts[0].state, 'ready');
   });
 }
 
-test('before downstream output, an opted-in pool retries 429 once and records stats for both attempts', async t => {
+test('before downstream output, a short 429 retries once on the same account and counts both attempts', async t => {
+  const f = await started(t, { two: true, retryAfter: '1', onceLimited: true });
+  await f.perform({ action: 'set-failover', enabled: true });
+  f.rejectUpstream();
+  const key = await issuePoolKey(f);
+  const start = performance.now();
+  assert.equal((await forward(f, key)).text, sse);
+  assert.ok(performance.now() - start >= 1000);
+  assert.deepEqual(f.calls.map(({ id, body }) => [id, JSON.parse(body)]), [['alpha', fixtureBody], ['alpha', fixtureBody]]);
+  const snapshot = (await f.state()).json;
+  assert.equal(snapshot.events.some(event => event.action === 'failover'), false);
+  const [alpha, beta] = snapshot.accounts;
+  assert.deepEqual([alpha.stats.requests, alpha.stats.failed, alpha.stats.ok, alpha.stats.consecutive429], [2, 1, 1, 0]);
+  assert.equal(alpha.state, 'ready');
+  assert.equal(beta.stats.requests, 0);
+});
+
+test('a long 429 keeps both pool and fixed requests paused until a confirmed trial', async t => {
   let now = 1_700_000_000_000;
   const f = await started(t, { two: true, serviceOptions: { now: () => now } });
   const key = await issuePoolKey(f);
   const fixed = (await f.action('key-create', ['alpha'])).json.details.keys[0].key;
   assert.deepEqual((await f.perform({ action: 'set-failover', enabled: true })).json.details, { enabled: true });
   f.rejectUpstream();
-  const response = await forward(f, key);
-  assert.equal(response.status, 200);
-  assert.equal(response.text, sse);
-  assert.deepEqual(f.calls.map(({ id, body }) => [id, JSON.parse(body)]), [['alpha', fixtureBody], ['beta', fixtureBody]]);
+  const limited = await forward(f, key);
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers['retry-after'], '15');
+  assert.equal((await forward(f, fixed)).status, 429);
+  assert.deepEqual(f.calls.map(c => c.id), ['alpha']);
   const snapshot = (await f.state()).json;
-  assert.deepEqual(snapshot.events.find(event => event.action === 'failover'), {
-    action: 'failover', at: new Date(now).toISOString(), from: 'alpha', to: 'beta', status: 429,
-  });
-  const [alpha, beta] = snapshot.accounts;
+  assert.equal(snapshot.events.some(event => event.action === 'failover'), false);
+  assert.equal(snapshot.accounts[1].stats.requests, 0);
+  const [alpha] = snapshot.accounts;
   assert.equal(alpha.state, 'cooldown');
   assert.deepEqual(alpha.stats, { requests: 1, ok: 0, failed: 1, lastStatus: 429, lastAt: new Date(now).toISOString(),
     inputTokens: 0, outputTokens: 0, cachedTokens: 0, consecutive429: 1,
     cooldownUntil: new Date(now + 15_000).toISOString(), lastError: 'http_429' });
-  assert.equal(beta.state, 'ready');
-  assert.equal(beta.stats.inputTokens, 4);
-  assert.equal(beta.stats.outputTokens, 2);
-  assert.equal(beta.stats.cachedTokens, 0);
+  now += 15_000;
   assert.equal((await forward(f, fixed)).status, 429);
   assert.equal((await f.state()).json.accounts[0].stats.consecutive429, 2);
   now += 14_999;
@@ -530,13 +604,41 @@ test('before downstream output, an opted-in pool retries 429 once and records st
   assert.deepEqual([after.requests, after.ok, after.failed, after.consecutive429, after.cooldownUntil, after.lastError], [3, 1, 2, 0, null, null]);
 });
 
+test('an explicit overload before output switches once and records both accounts', async t => {
+  const now = 1_700_000_000_000;
+  const f = await started(t, { two: true, serviceOptions: { now: () => now } });
+  const key = await issuePoolKey(f);
+  await f.perform({ action: 'set-failover', enabled: true });
+  f.behavior('alpha', 'overload');
+  const response = await forward(f, key);
+  assert.equal(response.status, 200);
+  assert.equal(response.text, sse);
+  assert.deepEqual(f.calls.map(({ id, body }) => [id, JSON.parse(body)]), [['alpha', fixtureBody], ['beta', fixtureBody]]);
+  const snapshot = (await f.state()).json;
+  assert.deepEqual(snapshot.events.find(event => event.action === 'failover'), {
+    action: 'failover', at: new Date(now).toISOString(), from: 'alpha', to: 'beta', status: 502,
+  });
+  const [alpha, beta] = snapshot.accounts;
+  assert.equal(alpha.state, 'partial');
+  assert.equal(alpha.faults[0].until, now + 368_000);
+  assert.deepEqual(alpha.stats, { requests: 1, ok: 0, failed: 1, lastStatus: 502, lastAt: new Date(now).toISOString(),
+    inputTokens: 0, outputTokens: 0, cachedTokens: 0, consecutive429: 0,
+    cooldownUntil: null, lastError: 'http_502' });
+  assert.equal(beta.state, 'ready');
+  assert.equal(beta.stats.inputTokens, 4);
+  assert.equal(beta.stats.outputTokens, 2);
+  assert.equal(beta.stats.cachedTokens, 0);
+  assert.deepEqual([beta.stats.requests, beta.stats.ok, beta.stats.failed], [1, 1, 0]);
+});
+
 test('a second eligible failure preserves its response and never schedules a third attempt', async t => {
   const f = await started(t, { two: true });
   await f.perform({ action: 'set-failover', enabled: true });
-  f.behavior('alpha', 429);
+  f.behavior('alpha', 'overload');
   f.behavior('beta', 429);
   const result = await forward(f, await issuePoolKey(f));
   assert.equal(result.status, 429);
+  assert.equal(result.text, syntheticPrivateMarker);
   assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'beta']);
   assert.equal((await f.state()).json.events.filter(event => event.action === 'failover').length, 1);
 });
@@ -587,7 +689,7 @@ test('follows an instance another process started instead of demanding this cons
   const f = await fixture(t);
   const session = await f.login();
   assert.equal((await session.action('add', ['alpha'])).status, 200);
-  f.authorize();
+  await f.authorize();
   assert.equal((await session.action('enable', ['alpha'])).status, 200);
   // The resident LoginAgent holds the account port; this console never calls start().
   // Use the port the fixture assigned to this account instead of a shared constant.
@@ -611,6 +713,187 @@ test('follows an instance another process started instead of demanding this cons
   assert.equal((await session.action('stop', ['alpha'])).json.error.code, 'external_instance');
 });
 
+test('duplicate quota reads share one failure without unlocking mutations or caching failures', async t => {
+  let calls = 0;
+  const f = await fixture(t, { serviceOptions: { readQuota: async () => {
+    if (++calls === 1) throw Object.assign(new Error('upstream'), {status:429});
+    return {primary:{usedPercent:12}};
+  } } });
+  const run = action => f.service.action({action, ids:['alpha']});
+  await run('add');
+  await f.authorize();
+  const first = run('usage');
+  const second = run('usage');
+  assert.throws(() => run('disable'), /相关账号操作/);
+  assert.throws(() => f.service.action({action:'usage', ids:['alpha','beta']}), /相关账号操作/);
+  assert.throws(() => f.service.action({action:'usage', ids:['alpha'], model:42}), /相关账号操作/);
+  const results = await Promise.all([first,second]);
+  assert.deepEqual(results[0],results[1]);
+  assert.equal(results[0].results[0].issue,'cooldown');
+  assert.equal(calls,1);
+  assert.equal((await run('usage')).results[0].error,null);
+  assert.equal(calls,2);
+});
+
+test('quota refresh waits for model recovery even when recovery fails, sharing only the quota result', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  let calls = 0;
+  const f = await started(t, {serviceOptions:{readQuota:async () => {
+    calls++;
+    entered.resolve();
+    await gate.promise;
+    return {primary:{usedPercent:15}};
+  }}});
+  const run = action => f.service.action({action,ids:['alpha']});
+  const recovery = f.service.action({action:'recover-model',ids:['alpha'],model:'fixture-model'});
+  const rejected = assert.rejects(recovery, {code:'recovery_failed'});
+  try {
+    const first = run('usage'), second = run('usage');
+    assert.throws(() => f.service.action({action:'gateway-stop',ids:[]}), {code:'testing'});
+    await rejected;
+    await entered.promise;
+    assert.throws(() => run('disable'), {code:'testing'});
+    gate.resolve();
+    const [a,b] = await Promise.all([first,second]);
+    assert.equal(a.results[0].usage.primary.usedPercent,15);
+    assert.deepEqual(a,b);
+    assert.equal(calls,1);
+  } finally { gate.resolve(); await rejected; }
+});
+
+test('HTTP refresh during three simultaneous model checks reads all three accounts once', async t => {
+  const ids = ['alpha','beta','gamma'];
+  const gate = Promise.withResolvers(), allEntered = Promise.withResolvers();
+  const calls = [];
+  let checking = false, entered = 0;
+  const f = await fixture(t, {serviceOptions:{
+    async checkAuthorized() {
+      if (checking) {
+        if (++entered === ids.length) allEntered.resolve();
+        await gate.promise;
+      }
+      return true;
+    },
+    async readQuota(_, id) {
+      calls.push(id);
+      return {primary:{usedPercent:12}};
+    },
+  }});
+  const session = await f.login();
+  await session.action('add',ids);
+  await f.authorize();
+  await session.action('enable',ids);
+  checking = true;
+  const checks = ids.map(id => session.action('recover-model',[id],'fixture-model'));
+  await allEntered.promise;
+  const registered = Promise.withResolvers();
+  const action = f.service.action.bind(f.service);
+  let requests = 0;
+  f.service.action = input => {
+    try { return action(input); }
+    finally { if (input.action === 'usage' && ++requests === ids.length) registered.resolve(); }
+  };
+  const refreshes = ids.map(id => session.action('usage',[id]));
+  try { await registered.promise; assert.equal(calls.length,0); }
+  finally { checking = false; gate.resolve(); }
+  await Promise.all(checks);
+  const results = await Promise.all(refreshes);
+  assert.deepEqual(results.map(r => r.status),[200,200,200]);
+  assert.deepEqual(results.map(r => r.json.details.results[0].id),ids);
+  assert.deepEqual(calls.sort(),ids);
+});
+
+test('quota refresh behind a batch reads only the requested account', async t => {
+  const f = await started(t);
+  const batch = f.service.action({action:'usage',ids:['alpha','beta']});
+  const single = f.service.action({action:'usage',ids:['beta']});
+  assert.deepEqual((await batch).results.map(r => r.id), ['alpha','beta']);
+  assert.deepEqual((await single).results.map(r => r.id), ['beta']);
+});
+
+test('a queued quota refresh cannot cross an authorization change', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const f = await started(t, {serviceOptions:{readQuota:async (_,id) => {
+    if (id === 'alpha') { entered.resolve(); await gate.promise; }
+    return {primary:{usedPercent:10}};
+  }}});
+  const batch = f.service.action({action:'usage',ids:['alpha','beta']});
+  await entered.promise;
+  const single = f.service.action({action:'usage',ids:['alpha']});
+  try { await unlink(join(f.root,'accounts','alpha','auth','fixture.json')); }
+  finally { gate.resolve(); }
+  await assert.rejects(single,{code:'identity_changed'});
+  assert.equal((await batch).results[0].usage,null);
+});
+
+// Regression: resident sampling wins publication while the account page is reading.
+for (const outcome of ['fresh', 'conflict again', '429', 'incomplete hold']) {
+  test(`quota publication race automatically rechecks once: ${outcome}`, async t => {
+    const { quotaAvailability } = await import('../pool/quota-availability.mjs');
+    let clock = Date.now(), calls = 0;
+    const sample = usedPercent => ({primary:{usedPercent}});
+    const f = await started(t, { serviceOptions: { now: () => clock, readQuota: async (root,id) => {
+      calls++;
+      if (calls === 2 && outcome === '429') throw Object.assign(new Error(), {status:429});
+      if (calls === 1 || outcome === 'conflict again') {
+        const newer = outcome === 'incomplete hold' ? {...sample(100), secondary:{usedPercent:5}} : sample(40);
+        const owner = routingIdentity(root,id);
+        assert.ok(owner);
+        assert.equal(quotaAvailability(root).record(id,owner,newer,++clock,++clock),true);
+        clock++;
+      }
+      return sample(calls === 1 ? 10 : 41);
+    } }});
+    const result = (await f.action('usage',['alpha'])).json.details.results[0];
+    assert.equal(calls,2);
+    if (outcome === 'fresh') {
+      assert.equal(result.error,null);
+      assert.equal(result.usage.primary.usedPercent,41);
+      assert.equal((await f.state()).json.accounts[0].usage.primary.usedPercent,41);
+    } else {
+      assert.equal(result.usage,null);
+      assert.equal(result.issue,outcome === '429' ? 'cooldown' : 'error');
+      if (outcome === '429') assert.match(result.error,/429/);
+      if (outcome === 'incomplete hold') {
+        assert.equal(quotaAvailability(f.root).snapshot().get('alpha').get(routingIdentity(f.root,'alpha')),true);
+      }
+    }
+  });
+}
+
+test('invalidation during automatic quota recheck prevents another upstream call', async t => {
+  const { createQuotaReader } = await import('./quota-reader.mjs');
+  const f = await started(t);
+  let calls = 0, rejected = false;
+  const reader = createQuotaReader({root:f.root, now:Date.now, checkAuthorized:()=>true,
+    readQuota:async () => { calls++; return {primary:{usedPercent:10}}; },
+    availability:{record(id) {
+      rejected = true;
+      queueMicrotask(() => reader.invalidate(id));
+      return false;
+    }}});
+  const result = await reader.usage({id:'alpha',environment:true,enabled:true});
+  assert.ok(rejected);
+  assert.equal(calls,1);
+  assert.equal(result.usage,null);
+  assert.equal(result.issue,'error');
+});
+
+test('background forecast cannot supersede a pending manual quota read', async t => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const f = await started(t, {serviceOptions:{readQuota:async (_,id,{usageOnly}) => {
+    if (!usageOnly) { entered.resolve(); await gate.promise; }
+    return {primary:{usedPercent:usageOnly ? 20 : 21}};
+  }}});
+  const key = await issuePoolKey(f);
+  const manual = f.action('usage',['alpha']);
+  await entered.promise;
+  try { await forward(f,key); } finally { gate.resolve(); }
+  const result = (await manual).json.details.results[0];
+  assert.equal(result.error,null);
+  assert.equal(result.usage.primary.usedPercent,21);
+});
+
 test('reads real quota per account and keeps the last good value when upstream fails', async t => {
   let failing = false;
   const reading = { email: 'fixture@example.invalid', planType: 'team', limitReached: false,
@@ -623,7 +906,7 @@ test('reads real quota per account and keeps the last good value when upstream f
   } } });
   const session = await f.login();
   assert.equal((await session.action('add', ['alpha'])).status, 200);
-  f.authorize();
+  await f.authorize();
   assert.equal((await session.action('enable', ['alpha'])).status, 200);
 
   const ok = await session.action('usage', ['alpha']);
@@ -643,7 +926,7 @@ test('the resident probe reads the model body instead of discarding it', async t
   const f = await fixture(t);
   const session = await f.login();
   assert.equal((await session.action('add', ['alpha'])).status, 200);
-  f.authorize();
+  await f.authorize();
   assert.equal((await session.action('enable', ['alpha'])).status, 200);
   const accountPort = (await session.state()).json.accounts[0].port;
   // Delay the body so a premature resume()/destroy() would lose it.
@@ -666,7 +949,7 @@ test('a foreign listener on the account port is not trusted as the resident inst
   const f = await fixture(t);
   const session = await f.login();
   assert.equal((await session.action('add', ['alpha'])).status, 200);
-  f.authorize();
+  await f.authorize();
   assert.equal((await session.action('enable', ['alpha'])).status, 200);
   const accountPort = (await session.state()).json.accounts[0].port;
   // Answers 401 to everything and accepts any Key: must never be reported as ready.
@@ -694,7 +977,7 @@ test('an empty reading never replaces the last good quota snapshot', async t => 
   const f = await fixture(t, { serviceOptions: { readQuota: async () => (reply === 'good' ? reading : null) } });
   const session = await f.login();
   assert.equal((await session.action('add', ['alpha'])).status, 200);
-  f.authorize();
+  await f.authorize();
   assert.equal((await session.action('enable', ['alpha'])).status, 200);
 
   assert.equal((await session.action('usage', ['alpha'])).json.details.results[0].usage.secondary.usedPercent, 40);
@@ -706,16 +989,17 @@ test('an empty reading never replaces the last good quota snapshot', async t => 
 });
 
 
-test('persistent pool key is visible to another service and resident retries only limits', async t => {
-  const f = await started(t, { two: true, serviceOptions: { residentPool: true } });
+test('persistent pool key is visible to another service and resident retries a short limit but not 403', async t => {
+  const f = await started(t, { two: true, retryAfter: '1', onceLimited: true, serviceOptions: { residentPool: true } });
   const manager = createAdminService({ root: f.root });
   t.after(() => manager.close());
   const { keys: [{ key }] } = await manager.action({ action: 'key-create', ids: [] });
   f.rejectUpstream();
   assert.equal((await forward(f, key)).status, 200);
-  assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'beta']);
-  f.behavior('beta', 403);
+  assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'alpha']);
+  f.behavior('alpha', 403);
   assert.equal((await forward(f, key)).status, 403);
+  assert.deepEqual(f.calls.map(call => call.id), ['alpha', 'alpha', 'alpha']);
   await manager.action({ action: 'key-revoke', ids: [] });
   assert.equal((await forward(f, key)).status, 401);
 });
@@ -793,7 +1077,7 @@ test('normal restart keeps the active callback alive and rejects new actions unt
     assert.equal((await state()).json.logins[0].phase, 'running');
     assert.equal((await action('onboard', ['beta'])).status, 503);
     assert.deepEqual(signals, []);
-    f.authorize();
+    await f.authorize();
   } finally {
     child.emit('exit', 0);
     await stopped;
@@ -834,7 +1118,7 @@ test('resident deletion waits for external release and exposes progress', async 
   const f = await fixture(t);
   const { action, perform, state } = await f.login();
   await action('add', ['alpha']);
-  f.authorize();
+  await f.authorize();
   await action('enable', ['alpha']);
   const row = (await state()).json.accounts[0];
   const resident = createServer((req, res) => res.writeHead(401).end());
@@ -859,7 +1143,7 @@ test('failed cleanup keeps the disabled row available for retry', async t => {
   const f = await fixture(t, { serviceOptions: { purgeAccount() { throw new Error('private path'); } } });
   const { action, perform, state } = await f.login();
   await action('add', ['alpha']);
-  f.authorize();
+  await f.authorize();
   await action('enable', ['alpha']);
   const row = (await state()).json.accounts[0];
   const result = await perform({ action: 'remove', ids: ['alpha'], confirmation: row.removalToken });
@@ -877,7 +1161,7 @@ test('a separate management service sees the resident model cooldown, switch out
   const rows = (await f.state()).json.accounts.map(({ id, port, enabled }) => ({ id, port, enabled }));
   const consoleService = createAdminService({
     root: f.root, gatewayPort: Number(new URL(f.base).port), accounts: () => rows,
-    checkAuthorized: () => true, now,
+    checkAuthorized: () => true, readQuota: async () => null, now,
   });
   t.after(() => consoleService.close());
   const key = await issuePoolKey(f);
@@ -895,13 +1179,187 @@ test('a separate management service sees the resident model cooldown, switch out
   f.behavior('alpha', null);
   assert.equal((await forward(f, key)).text, sse);
   assert.equal(f.calls.at(-1).id, 'beta');
-  clock += 368000;
+  const fixed=(await f.action('key-create',['alpha'])).json.details.keys[0].key;
+  clock += 367999;
+  const blocked = await forward(f, fixed);
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.json.error.code, 'account_unavailable');
+  assert.equal(f.calls.at(-1).id, 'beta');
+  clock++;
   assert.equal((await forward(f, key)).text, sse);
   assert.equal(f.calls.at(-1).id, 'beta');
-  const fixed=(await f.action('key-create',['alpha'])).json.details.keys[0].key;
+  assert.equal((await consoleService.state()).accounts[0].state, 'recovering');
+  f.behavior('alpha', 'recovered');
+  const recovery = await consoleService.action({ action: 'recover-model', ids: ['alpha'], model: fixtureBody.model });
+  assert.equal(recovery.restored, true);
+  assert.equal(f.calls.at(-1).id, 'alpha');
+  f.behavior('alpha', null);
   assert.equal((await forward(f,fixed)).text,sse);
   assert.equal(f.calls.at(-1).id,'alpha');
   assert.deepEqual((await consoleService.state()).accounts[0].faults, []);
+});
+
+async function healthFixture(t, options = {}) {
+  let clock = 1_700_000_000_000;
+  const now = () => clock;
+  const f = await started(t, { ...options, serviceOptions: { now } });
+  const health = createHealth({ root: f.root, now });
+  const account = async () => {
+    const res = await f.state();
+    assert.equal(res.status, 200);
+    return res.json.accounts.find(row => row.id === 'alpha');
+  };
+  return { root: f.root, health, now, advance: ms => { clock += ms; }, account, calls: f.calls };
+}
+
+test('the console keeps an in-flight rate response in cooldown at and beyond its deadline', async t => {
+  const f = await healthFixture(t);
+  const rate = { reason: 'rate', until: f.now() + 1000 };
+  const finish = f.health.beginLimit('alpha', fixtureBody.model, rate);
+  assert.equal(typeof finish, 'function');
+  let committed;
+  try {
+    f.advance(999);
+    assert.equal((await f.account()).state, 'cooldown');
+    f.advance(1);
+    for (const advance of [0, 1]) {
+      f.advance(advance);
+      assert.equal(f.health.trialAccounts().has('alpha'), false);
+      const row = await f.account();
+      assert.equal(row.faults.find(fault => fault.reason === 'rate').pending, true);
+      assert.equal(row.state, 'cooldown');
+      assert.equal(row.stats.cooldownUntil, null);
+    }
+  } finally {
+    committed = finish();
+  }
+  assert.ok(committed);
+  assert.equal(f.health.trialAccounts().has('alpha'), true);
+  assert.equal((await f.account()).state, 'recovering');
+});
+
+for (const reverse of [false, true]) {
+  test(`the console uses the latest account deadline with ${reverse ? 'longer' : 'shorter'} fault recorded first`, async t => {
+    const f = await healthFixture(t);
+    const latest = f.now() + 60_000;
+    const faults = [{ reason: 'connection', until: f.now() + 1000 }, { reason: 'rate', until: latest }];
+    for (const fault of reverse ? faults.reverse() : faults) assert.equal(f.health.recordFailure('alpha', fixtureBody.model, fault), true);
+    // A longer model-specific fault must not become the account deadline.
+    assert.equal(f.health.recordFailure('alpha', fixtureBody.model, { reason: 'overload', until: latest + 60_000 }), true);
+    const row = await f.account();
+    assert.equal(row.state, 'cooldown');
+    assert.equal(row.stats.cooldownUntil, new Date(latest).toISOString());
+  });
+}
+
+test('the console does not promise a cooldown deadline with an indefinite account hold', async t => {
+  const f = await healthFixture(t);
+  assert.equal(f.health.recordFailure('alpha', fixtureBody.model, { reason: 'rate', until: f.now() + 60_000 }), true);
+  assert.equal(f.health.recordFailure('alpha', fixtureBody.model, { reason: 'quota', until: null }), true);
+  const row = await f.account();
+  assert.equal(row.state, 'cooldown');
+  assert.equal(row.stats.cooldownUntil, null);
+});
+
+test('the console keeps elapsed authorization expired until the same identity rotates its token', async t => {
+  const f = await healthFixture(t);
+  const owner = routingIdentity(f.root, 'alpha');
+  assert.ok(owner);
+  assert.equal(f.health.recordFailure('alpha', fixtureBody.model, { reason: 'auth', until: f.now() + 1000 }), true);
+  f.advance(1000);
+  assert.equal(f.health.beginProbe('alpha', fixtureBody.model), null);
+  assert.equal((await f.account()).state, 'expired');
+
+  const path = join(f.root, 'accounts', 'alpha', 'auth', 'fixture.json');
+  const record = JSON.parse(await readFile(path, 'utf8'));
+  record.access_token = record.access_token.replace(/\.invalid$/, '.rotated');
+  await writeFile(path, JSON.stringify(record));
+  assert.equal(routingIdentity(f.root, 'alpha'), owner);
+  const row = await f.account();
+  assert.equal(row.state, 'recovering');
+  assert.ok(row.faults.some(fault => fault.reason === 'auth'));
+  assert.ok(!JSON.stringify(row).includes(record.access_token));
+  const probe = f.health.beginProbe('alpha', fixtureBody.model);
+  assert.equal(typeof probe, 'function');
+  probe(null, false);
+});
+
+test('manual recovery through the management endpoint restores only a renewed credential with a verified answer', async t => {
+  const model = 'gpt-6.2-sol';
+  const f = await started(t, { recoveredModel: model });
+  const health = createHealth({ root: f.root });
+  const owner = routingIdentity(f.root, 'alpha');
+  health.recordFailure('alpha', model, { reason: 'auth' });
+  const recover = () => f.action('recover-model', ['alpha'], model);
+  assert.equal((await recover()).status, 409);
+  const file = join(f.root, 'accounts', 'alpha', 'auth', 'fixture.json');
+  const data = JSON.parse(await readFile(file, 'utf8'));
+  const [prefix, encoded] = data.access_token.split('.');
+  const claims = JSON.parse(Buffer.from(encoded, 'base64url'));
+  const rotate = exp => writeFile(file, JSON.stringify({ ...data,
+    access_token: `${prefix}.${Buffer.from(JSON.stringify({ ...claims, exp })).toString('base64url')}.new` }));
+  await rotate(1);
+  assert.equal((await recover()).status, 409);
+  assert.equal(f.calls.length, 0);
+  await rotate(4102444800);
+  assert.equal(routingIdentity(f.root, 'alpha'), owner);
+  f.behavior('alpha', 'recovered');
+  assert.equal((await recover()).json.details.restored, true);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual((await f.state()).json.accounts[0].faults, []);
+  assert.equal((await recover()).status, 409);
+  assert.equal(f.calls.length, 1);
+});
+
+test('a shared rate is shown on other running accounts and deletion never clears it', async t => {
+  const f = await started(t, { two: true });
+  const health = createHealth({ root: f.root });
+  health.recordFailure('alpha', fixtureBody.model, { reason: 'rate', until: Date.now() + 300000 });
+  const state = (await f.state()).json;
+  assert.equal(state.accounts[1].state, 'cooldown');
+  assert.deepEqual(state.accounts[1].faults, []);
+  assert.deepEqual(state.domainLimit.accounts, ['alpha']);
+  const deleted = await f.perform({ action: 'remove', ids: ['alpha'], confirmation: state.accounts[0].removalToken });
+  assert.equal(deleted.json.error.code, 'unresolved_limit');
+  assert.equal((await f.state()).json.accounts[0].enabled, true);
+  assert.equal(health.snapshot()[0].reason, 'rate');
+});
+
+test('an unrelated rate cannot authorize a missing-model recovery preview', async t => {
+  const f = await healthFixture(t);
+  const model = fixtureBody.model;
+  assert.ok(f.health.recordFailure('alpha', model, { reason: 'model', detail: 'model_not_found' }));
+  assert.ok(f.health.recordFailure('alpha', model, { reason: 'rate', until: f.now() + 1000 }));
+  f.advance(60_000);
+  const before = f.calls.length;
+  assert.equal(f.health.beginProbe('alpha', model, { missing: true, requireModelFault: true }), null);
+  assert.ok((await f.account()).recoveryLimit?.message);
+  assert.equal(f.calls.length, before);
+});
+
+test('the console shows the other account’s rate hold on an overdue model recovery', async t => {
+  const f = await healthFixture(t, { two: true });
+  const model = fixtureBody.model;
+  assert.equal(f.health.recordFailure('alpha', model, { reason: 'overload', until: f.now() + 1000 }), true);
+  assert.equal(f.health.recordFailure('beta', model, { reason: 'rate', until: f.now() + 2000 }), true);
+  const before = f.calls.length;
+  f.advance(1000);
+  const active = await f.account();
+  f.advance(1000);
+  const unconfirmed = await f.account();
+  assert.equal(f.calls.length, before);
+  assert.ok(active.recoveryLimit?.message, 'an active rate hold blocks model recovery');
+  assert.ok(unconfirmed.recoveryLimit?.message, 'an elapsed rate hold still needs confirmation on its own account');
+});
+
+test('connection-only recovery preview respects a peer rate without probing', async t => {
+  const f = await healthFixture(t, { two: true });
+  const now = f.now();
+  f.health.recordFailure('alpha', null, { reason: 'connection', until: now });
+  f.health.recordFailure('beta', null, { reason: 'rate', until: now });
+  const before = f.calls.length;
+  assert.match((await f.account()).recoveryLimit.message, /共享限流/);
+  assert.equal(f.calls.length, before);
 });
 
 test('the console distinguishes a past overload, a live probe and an unavailable model', () => {
@@ -913,12 +1371,125 @@ test('the console distinguishes a past overload, a live probe and an unavailable
   assert.equal(faultSummary({ reason: 'quota', message: '额度耗尽', until: 200 }, 101), '额度耗尽');
 });
 
+test('resident recovery handles an idle account without a page, a task or a manual test', async t => {
+  let clock = 1_700_000_000_000;
+  let tick;
+  const now = () => clock;
+  const f = await started(t, { recoveredModel: 'gpt-6.2-sol', serviceOptions: {
+    residentPool: true, now,
+    recoverySchedule(callback) { tick = callback; },
+  } });
+  const health = createHealth({ root: f.root, now });
+  health.recordFailure('alpha', null, { reason: 'connection' });
+  clock += 60_000;
+  assert.equal(typeof tick, 'function');
+  await tick();
+  assert.equal(f.calls.length, 0, 'no paid probes by default');
+  const { recoveryBudget } = await import('../pool/recovery-budget.mjs');
+  const budget = recoveryBudget(f.root, now);
+  budget.setEnabled(true);
+  f.behavior('alpha', 'recovered');
+  await tick();
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].id, 'alpha');
+  assert.deepEqual(JSON.parse(f.calls[0].body), {
+    model: 'gpt-6.2-sol', input: 'What is 2 plus 3? Reply with only the digit.',
+    stream: false, store: false, max_output_tokens: 64,
+  });
+  assert.equal(budget.status().lastDay, 1);
+  assert.deepEqual(health.snapshot(), []);
+  assert.equal((await f.state()).json.accounts[0].state, 'ready');
+  await tick();
+  assert.equal(f.calls.length, 1);
+});
+
+test('resident rechecks an expired quota hold without a task and waits for official proof', async t => {
+  let clock = 1_700_000_000_000;
+  const now = () => clock;
+  const reads = [];
+  const response = Promise.withResolvers();
+  const f = await started(t, { serviceOptions: {
+    residentPool: true, now,
+    async readQuota(_root, id, { usageOnly }) {
+      reads.push([id, usageOnly]);
+      return response.promise;
+    },
+  } });
+  const { quotaAvailability } = await import('../pool/quota-availability.mjs');
+  const store = quotaAvailability(f.root);
+  const window = (usedPercent, reset) => ({
+    primary: { usedPercent, resetAt: new Date(reset).toISOString(), windowSeconds: 18000 },
+  });
+  const owner = routingIdentity(f.root, 'alpha');
+  for (const id of ['alpha', 'beta']) {
+    const sample = window(100, clock + 60_000);
+    assert.equal(store.record(id, routingIdentity(f.root, id), sample, clock, clock), true);
+  }
+  f.service.refreshResetQuotas();
+  assert.deepEqual(reads, []);
+  clock += 60_000;
+  f.service.refreshResetQuotas();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads.length, 1);
+  f.service.refreshResetQuotas();
+  assert.deepEqual(reads, [['alpha', true]], 'skip both an in-flight read and a stopped account');
+  assert.equal(store.snapshot().get('alpha').get(owner), true);
+  response.resolve(window(5, clock + 18_000_000));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.snapshot().get('alpha').get(owner), false);
+  assert.equal(f.calls.length, 0, 'a quota check never generates text');
+  await f.service.finishLogins();
+  f.service.refreshResetQuotas();
+  assert.equal(reads.length, 1);
+});
+
+test('idle resident refresh updates a separately opened console without a second quota request', async t => {
+  let clock = 1_800_000_000_000;
+  const now = () => clock;
+  const reads = [];
+  const quota = (usedPercent, until) => ({ primary: { windowSeconds: 18000, usedPercent, resetAt: new Date(until).toISOString() } });
+  const f = await started(t, { serviceOptions: { residentPool: true, now,
+    readQuota: async (_, id, options) => { reads.push([id, options.usageOnly]); return quota(12, clock + 18_000_000); } } });
+  const accounts = (await f.state()).json.accounts.filter(row => row.id === 'alpha').map(row => ({
+    id: row.id, port: row.port, enabled: true, environment: { proxyPort: 17901, locale: 'en_US.UTF-8', timezone: 'UTC' },
+  }));
+  const make = () => createAdminService({ root: f.root, gatewayPort: Number(new URL(f.base).port), accounts: () => accounts,
+    now, checkAuthorized: () => true, readQuota: async (_, id, options) => {
+      reads.push([id, options.usageOnly]); return quota(100, clock + 60_000);
+    } });
+  const consoleService = make(); t.after(consoleService.close);
+  const old = (await consoleService.action({ action: 'usage', ids: ['alpha'] })).results[0];
+  assert.equal(old.usage.primary.usedPercent, 100);
+  assert.equal((await f.state()).json.accounts[0].state, 'cooldown');
+  clock += 61_000;
+  f.service.refreshResetQuotas();
+  await new Promise(resolve => setImmediate(resolve));
+  const reopened = make(); t.after(reopened.close);
+  const current = (await f.state()).json.accounts[0];
+  for (const client of [consoleService, reopened]) {
+    const state = await client.state();
+    assert.equal(state.gateway.external, true);
+    const row = state.accounts[0];
+    assert.equal(row.state, 'ready');
+    assert.equal(row.usage.primary.usedPercent, 12);
+    assert.equal(row.usageVersion, current.usageVersion);
+    assert.notEqual(row.usageVersion, old.usageVersion);
+    assert.equal(row.usageAt, clock);
+  }
+  assert.deepEqual(reads, [['alpha', false], ['alpha', true]]);
+  assert.equal(f.calls.length, 0);
+});
+
 test('manual recovery can restore a cooling model only after a valid answer from the same account', async t => {
-  const f = await started(t, { two: true, serviceOptions: { now: () => 1000 } });
+  let clock = 1000;
+  const f = await started(t, { two: true, serviceOptions: { now: () => clock } });
   const fixed = (await f.action('key-create', ['alpha'])).json.details.keys[0].key;
   f.behavior('alpha', 'overload');
   assert.equal((await forward(f, fixed)).status, 502);
   const recover = () => f.action('recover-model', ['alpha'], fixtureBody.model);
+  assert.equal((await recover()).status, 409);
+  assert.equal(f.calls.length, 1);
+  clock = 369000;
   f.behavior('alpha', null); // A generic HTTP 200 stream is insufficient.
   assert.equal((await recover()).status, 409);
   assert.equal((await f.state()).json.accounts[0].faults[0].until, 369000);
@@ -934,6 +1505,7 @@ test('manual model recovery respects trial slots and only clears a confirmed suc
   const key = await issuePoolKey(f);
   f.behavior('alpha', 'overload');
   assert.equal((await forward(f, key)).status, 502);
+  clock += 368000;
   const rule = { color: 'green', enabled: true, priority: 'trial', limit: 5 };
   const tag = (await f.perform({ action: 'tag-create', name: '试用', rule })).json.details.tags[0].id;
   await f.perform({ action: 'tag-move', tag, ids: ['alpha'] });
@@ -1023,7 +1595,7 @@ test('manual quota and model discovery leave an authorized disabled account stop
   assert.match((await run('usage')).json.details.results[0].error, /授权/);
   assert.equal((await run('models')).status, 409);
   assert.equal(reads, 0);
-  f.authorize();
+  await f.authorize();
   assert.equal((await run('usage')).json.details.results[0].usage.primary.usedPercent, 17);
   assert.equal(reads, 1);
   assert.deepEqual((await run('models')).json.details.results[0].models, ['fixture-model']);
@@ -1034,11 +1606,33 @@ test('manual quota and model discovery leave an authorized disabled account stop
   assert.equal((await run('start')).status, 409);
 });
 
+test('explicit benchmark opt-in waits for the tagged Team directory, charges one attempt, and stops when paused', async t => {
+  const model = 'gpt-6.2-sol';
+  let tick, clock = 1_800_000_000_000;
+  const f = await started(t, { catalogModel: model, qualityReply: model, serviceOptions: {
+    benchmarkEnabled: true, now: () => clock, scheduleBenchmark(callback) { tick = callback; },
+  } });
+  await tick();
+  assert.equal(f.calls.length, 0);
+  const rule = { color: 'blue', priority: 'normal', enabled: true, limit: 1 };
+  const tag = (await f.perform({ action: 'tag-create', name: '降智', rule })).json.details.tags[0].id;
+  await f.perform({ action: 'tag-move', tag, ids: ['alpha'] });
+  await tick();
+  assert.deepEqual(f.calls.map(c => c.path), ['/v1/models', '/v1/responses']);
+  assert.equal(JSON.parse(f.calls[1].body).model, model);
+  clock += 3600001;
+  await tick();
+  assert.equal(f.calls.length, 2, 'tag limit applies to automatic questions');
+  await f.perform({ action: 'tag-rename', tag, name: '降智', rule: { ...rule, enabled: false, limit: null } });
+  await tick();
+  assert.equal(f.calls.length, 2, 'no paid checks on a paused tag');
+});
+
 test('image-only catalog sends neither question and releases the temporary instance', async t => {
   const f = await fixture(t, {catalogModel:'gpt-image-2'});
   const session = await f.login();
   await session.action('add', ['alpha']);
-  f.authorize();
+  await f.authorize();
   const result = await session.action('quality-test', ['alpha']);
   assert.equal(result.json.error.code, 'quality_model_unavailable');
   assert.deepEqual(f.calls.map(c => c.path), ['/v1/models']);
@@ -1055,7 +1649,7 @@ test('quality requests use only 6.2 Sol, and rejected runs preserve prior result
     const f = await fixture(t, {catalogModel, qualityReply});
     const session = await f.login();
     await session.action('add',['alpha']);
-    f.authorize();
+    await f.authorize();
     const dir = join(f.root,'accounts','alpha');
     await mkdir(dir,{recursive:true,mode:0o700});
     const previous = JSON.stringify({at:1,model:'gpt-6.1-sol',grade:'通过'});
@@ -1085,4 +1679,111 @@ test('Sub2API import and preview are disabled before registering accounts', asyn
     assert.equal(response.json.error.code, 'import_disabled');
   }
   assert.equal((await state()).json.accounts.length, 0);
+});
+
+test('Team Fast action updates only verified Team requests and preserves explicit tiers and numeric text', async t => {
+  const f = await started(t, { two: true });
+  const betaAuth = join(f.root, 'accounts', 'beta', 'auth', 'fixture.json');
+  const record = JSON.parse(await readFile(betaAuth, 'utf8'));
+  const [header, claims, signature] = record.access_token.split('.');
+  const jwt = JSON.parse(Buffer.from(claims, 'base64url'));
+  jwt['https://api.openai.com/auth'].chatgpt_plan_type = 'plus';
+  record.access_token = [header, Buffer.from(JSON.stringify(jwt)).toString('base64url'), signature].join('.');
+  record.plan_type = 'plus';
+  await writeFile(betaAuth, JSON.stringify(record));
+  const set = { action: 'set-team-fast', enabled: true };
+  assert.equal((await f.send('/api/action', { method: 'POST', body: set })).status, 401);
+  assert.equal((await f.perform({ ...set, ids: ['beta'] })).status, 400);
+  assert.deepEqual((await f.perform(set)).json.details, { enabled: true, configured: 1 });
+  const body = '{"model":"fixture-model","input":"测试","number":9007199254740993}';
+  const forward = async (id, payload) => {
+    const key = (await f.action('key-create', [id])).json.details.keys[0].key;
+    assert.equal((await f.send('/v1/responses', { base: f.base, method: 'POST', headers: { authorization: `Bearer ${key}` }, body: payload })).status, 200);
+    return f.calls.at(-1).body;
+  };
+  assert.equal(await forward('alpha', body), body.slice(0, -1) + ',"service_tier":"priority"}');
+  assert.equal(await forward('beta', body), body);
+  const explicit = body.slice(0, -1) + ',"service_tier":"default"}';
+  assert.equal(await forward('alpha', explicit), explicit);
+  await f.perform({ ...set, enabled: false });
+  assert.equal(await forward('alpha', body), body);
+});
+
+test('旧质量记录不展示答案；损坏的状态只隔离对应账号，不能解除旧限制', async t => {
+  const model = 'gpt-6.2-sol';
+  const f = await started(t, { two: true, catalogModel: model, qualityReply: model });
+  const key = await issuePoolKey(f);
+  const account = join(f.root, 'accounts', 'alpha');
+  const file = join(account, 'quality-status.json');
+  const until = Date.now() + 60_000;
+  const alpha = async () => {
+    const response = await f.state();
+    assert.equal(response.status, 200);
+    const [first, second] = response.json.accounts;
+    assert.equal(second.state, 'ready');
+    assert.equal(second.qualityError, undefined);
+    return first;
+  };
+  const onlyBeta = async () => {
+    assert.equal((await forward(f, key)).status, 200);
+    assert.equal(f.calls.at(-1).id, 'beta');
+  };
+  await writeFile(file, JSON.stringify({ grade: '未通过', until }));
+  await writeFile(join(account, 'quality-result.json'), '{}');
+  const old = await alpha();
+  assert.equal(old.state, 'cooldown');
+  assert.match(old.qualityError, /详情/);
+  assert.equal(old.qualityResult, undefined);
+  await onlyBeta();
+  assert.equal((await f.action('quality-test', ['alpha'])).status, 200);
+  const assessed = await alpha();
+  assert.equal(assessed.state, 'cooldown');
+  assert.equal(assessed.quality.until, until);
+  assert.equal(assessed.qualityResult.first.text, '21');
+  await onlyBeta();
+  const record = join(account, 'auth', 'fixture.json');
+  const original = JSON.parse(await readFile(record, 'utf8'));
+  const parts = original.access_token.split('.');
+  const claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
+  claims.sub = 'other-fixture-user';
+  parts[1] = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  await writeFile(record, JSON.stringify({ ...original, access_token: parts.join('.') }));
+  const changed = await alpha();
+  assert.equal(changed.state, 'cooldown');
+  assert.equal(changed.qualityResult, undefined);
+  assert.equal((await f.action('quality-test', ['alpha'])).status, 200);
+  assert.equal((await alpha()).quality.until, until);
+  await onlyBeta();
+  await writeFile(file, JSON.stringify({ grade: '未通过', until: 1 }));
+  const expired = await alpha();
+  assert.equal(expired.state, 'ready');
+  assert.equal(expired.qualityError, undefined);
+  for (const data of ['{', { grade: '未通过', until, owner: 'invalid' }, { grade: '未通过', model: {} },
+    { grade: '通过', until, legacyHold: 'invalid' }]) {
+    await writeFile(file, typeof data === 'string' ? data : JSON.stringify(data));
+    const damaged = await alpha();
+    assert.equal(damaged.state, 'unknown');
+    assert.match(damaged.qualityError, /质量状态/);
+    await onlyBeta();
+  }
+  assert.equal((await f.action('disable', ['beta'])).status, 200);
+  assert.equal((await forward(f, key)).status, 503);
+});
+
+test('manual assessment uses the selected gateway account; a wrong answer records no quarantine', async t => {
+  const f = await started(t, { two: true, catalogModel: 'gpt-6.2-sol', qualityReply: 'gpt-6.2-sol', qualityText: '19' });
+  await mkdir(join(f.root, 'accounts', 'alpha'), { recursive: true, mode: 0o700 });
+  const r = await f.action('quality-test', ['alpha']);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.details.grade, '未通过');
+  assert.equal(Object.hasOwn(r.json.details, 'until'), false);
+  assert.deepEqual(f.calls.filter(c => c.path === '/v1/responses').map(c => [c.id, JSON.parse(c.body).max_output_tokens]), [['alpha', 8192], ['alpha', 8192]]);
+  const alpha = (await f.state()).json.accounts.find(row => row.id === 'alpha');
+  assert.equal(alpha.state, 'ready');
+  assert.equal(alpha.stats.requests, 3); // gateway catalog + two fixed-account generations
+  assert.deepEqual(alpha.faults, []);
+  await f.action('gateway-stop');
+  const before = f.calls.length;
+  assert.equal((await f.action('quality-test', ['alpha'])).status, 409);
+  assert.equal(f.calls.length, before);
 });

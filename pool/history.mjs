@@ -25,6 +25,8 @@ function project(row) {
     const n = row[key];
     result[key] = Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER && (key.endsWith('Ms') || Number.isInteger(n)) ? n : null;
   }
+  if (result.inputTokens !== null && result.cachedTokens > result.inputTokens) result.cachedTokens = null;
+  if (result.outputTokens !== null && result.reasoningTokens > result.outputTokens) result.reasoningTokens = null;
   return result;
 }
 
@@ -39,13 +41,25 @@ export function createHistory(root) {
   function lost() { dropped++; warn(); return false; }
   // Collapse a burst into one conservative interval; never enqueue one message per dropped request.
   const gaps = new Map();
+  let gapWrites = 0, scheduled = false;
   function missing(row) {
     markQuotaGap(gaps, row);
+    if (!scheduled && !writes && !failed) {
+      scheduled = true;
+      setImmediate(() => {
+        scheduled = false;
+        if (!closed && !failed && gaps.size) {
+          try { flushGap(start()); } catch { warn(); }
+        }
+      });
+    }
     return lost();
   }
   function flushGap(target) {
     if (!gaps.size) return;
-    target.postMessage({ kind: 'gap', row: [...gaps.values()] });
+    target.ref();
+    target.postMessage({ id: -1, kind: 'gap', row: [...gaps.values()] });
+    gapWrites++;
     gaps.clear();
   }
   function start() {
@@ -54,13 +68,14 @@ export function createHistory(root) {
     worker = new Worker(new URL('./history-worker.mjs', import.meta.url), { workerData: { root }, execArgv: [] });
     worker.on('message', ({ id, result, error }) => {
       if (id === 0) { writes--; if (error) lost(); if (!closed) flushGap(worker); }
+      else if (id === -1) { gapWrites--; if (error) warn(); }
       else {
         const request = pending.get(id);
         pending.delete(id);
         if (error) request?.reject(new Error(error));
         else request?.resolve(result);
       }
-      if (!pending.size && !writes) worker.unref();
+      if (!pending.size && !writes && !gapWrites) worker.unref();
     });
     const stop = () => {
       if (failed) return;
@@ -89,13 +104,14 @@ export function createHistory(root) {
       try {
         const rows = quotaRows(account, owner, usage, startAt, at);
         if (!rows.length) return false;
-        if (closed || writes >= MAX_WRITES) return lost();
+        if (closed) return lost();
+        if (writes >= MAX_WRITES) return missing({account, owner, at:startAt, durationMs:at-startAt});
         const target = start();
         target.ref();
         target.postMessage({ id: 0, kind: 'quota-write', row: rows });
         writes++;
         return true;
-      } catch { return lost(); }
+      } catch { return missing({account, owner, at:startAt, durationMs:at-startAt}); }
     },
     async quotaCycles(account, owner) {
       if (closed || pending.size >= MAX_QUERIES) throw new Error('历史统计已关闭或查询繁忙。');
@@ -112,7 +128,7 @@ export function createHistory(root) {
         target.postMessage({ id: 0, kind: 'record', row: value });
         writes++;
         return true;
-      } catch { return lost(); }
+      } catch { return missing(row); }
     },
     async query(filters = {}) {
       if (closed || pending.size >= MAX_QUERIES) throw new Error('历史统计已关闭或查询繁忙。');
@@ -127,7 +143,7 @@ export function createHistory(root) {
     },
     close() {
       closed = true;
-      return closing ??= worker && !failed ? request('close') : Promise.resolve();
+      return closing ??= !failed && (worker || gaps.size) ? request('close') : Promise.resolve();
     },
   };
 }

@@ -1,4 +1,4 @@
-import { teamIdentity } from './accounts.mjs';
+import { teamIdentity } from './account-identity.mjs';
 import { teamFastStore } from './health-store.mjs';
 
 export function setTeamFast(root, accounts, enabled) {

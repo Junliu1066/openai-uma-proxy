@@ -40,9 +40,22 @@ export function createCredentials(api) {
     el.setAttribute('aria-label', '复制' + label);
     return el;
   }
+  let revealVersion=0, hideTimer;
+  function maskAll(){
+    revealVersion++;
+    clearTimeout(hideTimer);
+    for(const el of get('rows').querySelectorAll('[data-mask]')){
+      el.textContent=el.dataset.mask;el.nextElementSibling.textContent='显示';
+      el.nextElementSibling.setAttribute('aria-pressed','false');
+      el.nextElementSibling.setAttribute('aria-label','显示'+el.nextElementSibling.dataset.subject);
+    }
+  }
+  get('hide').onclick=maskAll;
   function render() {
+    maskAll();
     const body = get('rows');
     body.replaceChildren();
+    get('count').textContent='';
     if (!data) return;
     const query = get('search').value.trim().toLowerCase();
     const { revision, expires } = data;
@@ -51,26 +64,38 @@ export function createCredentials(api) {
       const id = row.id;
       const readPassword = async () => (await request({ action:'password', revision, id })).password;
       const tr = body.insertRow();
-      tr.insertCell().append(row.email, copy('邮箱', () => row.email));
-      const masked = element('code', '••••••••');
-      const toggle = button('显示', async el => {
-        const show = el.textContent === '显示';
-        masked.textContent = show ? await readPassword() : '••••••••';
-        el.textContent = show ? '隐藏' : '显示';
-      });
-      tr.insertCell().append(masked, toggle, copy('密码', readPassword));
-      const otp = element('span', row.code);
-      otp.className = 'otp';
-      tr.insertCell().append(otp, copy('验证码', () => {
-        if (Date.now() >= expires) throw new Error('验证码正在更新，请重新复制。');
+      tr.insertCell().append(element('span',row.email), copy('邮箱', () => row.email));
+      function protectedCell(label,mask,read) {
+        const code=element('code',mask);code.dataset.mask=mask;
+        const toggle=button('显示',async el=>{
+          const showing=el.getAttribute('aria-pressed')==='true';
+          maskAll();if(showing)return;
+          const version=revealVersion;
+          const value=await read();
+          if(version!==revealVersion||!timer||document.hidden||!el.isConnected||Date.now()>=expires)return;
+          code.textContent=value;el.textContent='隐藏';el.setAttribute('aria-pressed','true');
+          el.setAttribute('aria-label','隐藏'+el.dataset.subject);
+          hideTimer=setTimeout(maskAll,Math.min(10000,expires-Date.now()));
+        });
+        toggle.dataset.subject=label+'：'+row.email;
+        toggle.setAttribute('aria-label','显示'+toggle.dataset.subject);
+        toggle.setAttribute('aria-pressed','false');
+        const cell=tr.insertCell();cell.dataset.label=label;
+        const copier=copy(label,read);copier.setAttribute('aria-label','复制'+label+'：'+row.email);
+        cell.append(code,toggle,copier);
+      }
+      protectedCell('密码','••••••••',readPassword);
+      protectedCell('验证码','••• •••',()=>{
+        if(Date.now()>=expires)throw new Error('验证码正在更新，请重新复制。');
         return row.code;
-      }));
+      });
       tr.insertCell().append(button('编辑', () => open(row)), button('删除', async () => {
         if (confirm('从密码与 2FA 删除 ' + row.email + '？删除后无法撤销。')) {
           await save({ action:'delete', revision, id });
         }
       }));
     }
+    get('count').textContent=`共 ${body.rows.length} 条凭据`;
     if (!body.rows.length) {
       const cell = body.insertRow().insertCell();
       cell.colSpan = 4;
@@ -80,7 +105,9 @@ export function createCredentials(api) {
   function tick() {
     if (!timer) return;
     const seconds = data ? Math.ceil((data.expires - Date.now()) / 1000) : 0;
-    get('clock').textContent = seconds > 0 && data.rows.length ? seconds + ' 秒后更新' : '';
+    get('progress').hidden=!data?.rows.length;
+    get('progress').value=Math.max(0,seconds);
+    get('clock').textContent = seconds > 0 && data.rows.length ? `验证码 ${seconds} 秒后更新` : '';
     if (seconds <= 0 && Date.now() >= retryAt && !saving) {
       data = undefined;
       render();
@@ -88,6 +115,8 @@ export function createCredentials(api) {
     }
   }
   async function refresh() {
+    if(!timer||saving)return;
+    maskAll();
     const current = ++generation;
     retryAt = Infinity;
     status('正在读取…');
@@ -128,7 +157,8 @@ export function createCredentials(api) {
     }
   }
   function open(row) {
-    if (!data || saving) return;
+    if (!timer || !data || saving) return;
+    maskAll();
     form.reset();
     error.textContent = '';
     draft = { revision:data.revision, action:row ? 'edit' : 'import', id:row?.id };
@@ -153,6 +183,7 @@ export function createCredentials(api) {
   get('import').onclick = () => open();
   get('refresh').onclick = () => { if (!saving) void refresh(); };
   get('search').oninput = render;
+  window.addEventListener('pagehide',maskAll);
   document.addEventListener('visibilitychange', () => {
     if (!timer) return;
     if (document.hidden) render();

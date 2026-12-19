@@ -1,4 +1,4 @@
-import { readTags, validRule } from '../admin/tags.mjs';
+import { readTags } from './tags-catalog.mjs';
 import { tagStore } from './health-store.mjs';
 
 // Local calendar days, including days with a daylight-saving transition.
@@ -14,11 +14,7 @@ export function tagPolicy(root, now) {
   function snapshot() {
     const rules = new Map();
     for (const tag of readTags(root)) {
-      if (tag.rule !== undefined && !validRule(tag.rule)) throw Error('标签规则无效');
-      for (const id of tag.members) {
-        if (rules.has(id)) throw Error('账号标签重复');
-        rules.set(id, tag.rule);
-      }
+      for (const id of tag.members) rules.set(id, tag.rule);
     }
     let counts;
     function eligible(id, rows, time) {
