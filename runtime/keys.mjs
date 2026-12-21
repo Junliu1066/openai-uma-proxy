@@ -1,3 +1,4 @@
+import { privateAccess } from '../pool/private-access.mjs';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
@@ -14,7 +15,7 @@ const recordFormat = /^[a-f0-9]{64}(?::[a-f0-9]{24}:[a-f0-9]{32}:(?:[a-f0-9]{2})
 function privateDirectory(target) {
   const stat = lstatSync(target, { throwIfNoEntry: false });
   if (!stat) return false;
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) {
+  if (!stat.isDirectory() || !privateAccess(target,stat,0o700,0o7777)) {
     throw new Error('Invalid private key directory');
   }
   return true;
@@ -29,7 +30,7 @@ function privateFile(target) {
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o600 || stat.size > 512) {
+    if (!stat.isFile() || !privateAccess(target,stat,0o600,0o7777) || stat.size > 512) {
       throw new Error('Invalid key record');
     }
     return { bytes: readFileSync(fd), createdAt: stat.mtime.toISOString() };
@@ -79,6 +80,7 @@ export function keyStore(root, { pool = false, beforeCreate } = {}) {
       stage(temporary, randomBytes(32));
       try { linkSync(temporary, target); }
       catch (error) { if (error.code !== 'EEXIST') throw error; }
+      finally { remove(temporary); } // A published vault must have just one link before validation.
       vault = privateFile(target);
     }
     if (vault?.bytes.length !== 32) throw new Error('Invalid key vault');

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { join } from 'node:path';
 import { retryTime } from './retry-time.mjs';
 
 // Pass credentials on stdin, never in argv. Keep only transport metadata on errors.
@@ -26,7 +27,8 @@ export function requestJson(path, {
       '%{time_appconnect}|%{time_starttransfer}|%{time_total}|%header{retry-after}'],
   ];
   return new Promise((resolve, reject) => {
-    const child = run('/usr/bin/curl', ['-q', '--config', '-'], { stdio: ['pipe', 'pipe', 'pipe'], signal });
+    const curl = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'curl.exe') : '/usr/bin/curl';
+    const child = run(curl, ['-q', '--config', '-'], { stdio: ['pipe', 'pipe', 'pipe'], signal, windowsHide:true });
     child.stdin.once?.('error', reject);
     let body = '';
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');

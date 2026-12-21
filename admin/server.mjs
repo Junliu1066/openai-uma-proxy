@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AdminError, createAdminService } from './service.mjs';
 
-const defaultRoot = fileURLToPath(new URL('../.pool-state', import.meta.url));
+import { defaultRoot } from '../pool/account-catalog.mjs';
 const sessionDuration = 30 * 24 * 60 * 60;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const assetPaths = new Map([

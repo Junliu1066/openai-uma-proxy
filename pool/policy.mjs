@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { lstatSync, mkdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { validId } from './account-catalog.mjs';
@@ -95,7 +96,7 @@ export function createPolicy({ config = configFromEnv(), root, now = Date.now } 
     try {
       if (path) {
         const stat = lstatSync(root);
-        if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) return null;
+        if (!stat.isDirectory() || !privateAccess(root,stat,0o700,0o7777)) return null;
         mkdirSync(path, {mode:0o700});
       }
     } catch { return null; }

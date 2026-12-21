@@ -16,7 +16,7 @@ export function readMembership(root, kind) {
   }
   try {
     const info = fstatSync(fd);
-    privateFile(info);
+    privateFile(info,join(root,kind + '.json'));
     if (info.size > 2 * 1024 * 1024) throw new Error('账号清单过大');
     const rows = JSON.parse(readFileSync(fd, 'utf8'));
     const ids = new Set(), members = new Set();

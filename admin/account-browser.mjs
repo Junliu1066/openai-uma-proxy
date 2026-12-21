@@ -1,3 +1,4 @@
+import { privateAccess } from '../pool/private-access.mjs';
 import { spawn } from 'node:child_process';
 import { access, lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -6,6 +7,13 @@ import { join } from 'node:path';
 import { checkEgress, proxyFor, validId } from '../pool/accounts.mjs';
 
 async function chromePath() {
+  if (process.platform === 'win32') {
+    for (const base of [process.env.ProgramFiles,process.env['ProgramFiles(x86)'],process.env.LOCALAPPDATA].filter(Boolean)) {
+      const exe = join(base,'Google','Chrome','Application','chrome.exe');
+      try { await access(exe); return exe; } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    throw Error('Chrome unavailable');
+  }
   for (const base of ['/Applications', join(homedir(), 'Applications')]) {
     const path = join(base, 'Google Chrome.app/Contents/MacOS/Google Chrome');
     try { await access(path); return path; }
@@ -20,7 +28,7 @@ async function privateDirectory(path, create = false) {
     catch (error) { if (error.code !== 'EEXIST') throw error; }
   }
   const info = await lstat(path);
-  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) throw Error('unsafe directory');
+  if (!info.isDirectory() || !privateAccess(path,info,0,0o077)) throw Error('unsafe directory');
 }
 
 export async function boundProfile(root, row, check = checkEgress) {
@@ -39,7 +47,7 @@ export async function boundProfile(root, row, check = checkEgress) {
   catch (error) {
     if (error.code !== 'EEXIST') throw error;
     const info = await lstat(path);
-    if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) ||
+    if (!info.isFile() || !privateAccess(path,info,0,0o077) ||
         await readFile(path, 'utf8') !== digest) throw Object.assign(Error('binding changed'), {code:'BINDING_CHANGED'});
   }
   return profile;

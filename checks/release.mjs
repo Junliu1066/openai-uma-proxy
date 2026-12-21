@@ -6,8 +6,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
-const directories = new Set(['admin','runtime','pool','ops','compat','clients','catalogs']);
-const extensions = /\.(?:m?js|css|html|json|sh|py|patch|go)$/;
+const directories = new Set(['admin','runtime','pool','ops','compat','clients','catalogs','windows']);
+const extensions = /\.(?:m?js|css|html|json|sh|py|patch|go|ps1|cmd)$/;
 export const runtimeFile = path => !path.endsWith('.test.mjs') && !path.endsWith('_test.go') &&
   extensions.test(path) && (!path.includes('/') || directories.has(path.split('/')[0]));
 const sha = data => createHash('sha256').update(data).digest('hex');

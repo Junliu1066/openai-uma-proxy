@@ -1,3 +1,4 @@
+import { privateAccess } from '../pool/private-access.mjs';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,7 +8,7 @@ const hex = size => randomBytes(size).toString('hex');
 const mac = (secret, text) => createHmac('sha256', secret).update(text).digest('hex');
 function privateDir(path) {
   const stat = lstatSync(path);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) throw new Error('非私有目录');
+  if (!stat.isDirectory() || !privateAccess(path,stat,0o700,0o7777)) throw new Error('非私有目录');
 }
 export function launchKeys(root, validId) {
   const dir = join(root, 'codex-launch-keys');
@@ -25,7 +26,7 @@ export function launchKeys(root, validId) {
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const st = fstatSync(fd);
-      if (!st.isFile() || st.size !== 64 || st.uid !== process.getuid() || (st.mode & 0o7777) !== 0o600) throw new Error('非私有签名记录');
+      if (!st.isFile() || st.size !== 64 || !privateAccess(path,st,0o600,0o7777)) throw new Error('非私有签名记录');
       const key = readFileSync(fd, 'ascii');
       if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('签名记录无效');
       return key;

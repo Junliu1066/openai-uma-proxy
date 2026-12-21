@@ -25,9 +25,10 @@ async function readJson(response) {
 }
 
 // Explicit direct transport: do not inherit a global fetch dispatcher or HTTP proxy.
-function postLocal(url, { headers, signal, body }) {
+function postLocal(url, { headers, signal, body, createConnection }) {
   return new Promise((resolve, reject) => {
-    const outgoing = request(url, { method: 'POST', agent: false, headers, signal }, incoming => {
+    const transport = createConnection ? { createConnection } : { agent: false };
+    const outgoing = request(url, { method: 'POST', ...transport, headers, signal }, incoming => {
       const headers = new Headers();
       for (const [name, value] of Object.entries(incoming.headers)) if (typeof value === 'string') headers.set(name, value);
       resolve({ status: incoming.statusCode, headers, body: incoming });
@@ -39,7 +40,7 @@ function postLocal(url, { headers, signal, body }) {
 
 // Shared by recovery and quality. Only the named local instance is contacted;
 // no redirect, fallback, retry, session state or gateway key is used here.
-export function createQualityProbe({ accounts, backendKey, recoveryBody, reserveProbe, beginLimit, onLimit, capture = () => null, now = Date.now, fetchImpl = postLocal }) {
+export function createQualityProbe({ accounts, backendKey, connectExecutor, recoveryBody, reserveProbe, beginLimit, onLimit, capture = () => null, now = Date.now, fetchImpl = postLocal }) {
   return async ({ id, model, input, signal, beforeSend, leaseCurrent }) => {
     let release, deadline;
     try {
@@ -60,6 +61,7 @@ export function createQualityProbe({ accounts, backendKey, recoveryBody, reserve
       if (signal?.aborted || stamp?.owner !== capture(id)?.owner || (beforeSend && !beforeSend(row))) return unavailable();
       deadline = AbortSignal.timeout(12_000);
       const response = await fetchImpl(`http://127.0.0.1:${row.port}${path}`, {
+        ...(connectExecutor && { createConnection: (_,callback) => { connectExecutor(row,callback); } }),
         method: 'POST', redirect: 'error', body, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'application/json' },
       });

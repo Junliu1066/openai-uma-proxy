@@ -2,9 +2,13 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { ensureWindowsRoot } from './private-fs.mjs';
+import { privateAccess } from './private-access.mjs';
 export const projectDir = fileURLToPath(new URL('../', import.meta.url));
-export const defaultRoot = join(projectDir, '.pool-state');
-export const bridgeEnv = () => ({ ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` });
+export const defaultRoot = process.platform === 'win32' ? ensureWindowsRoot() : join(projectDir, '.pool-state');
+export const bridgeEnv = () => ({ ...process.env, PATH: process.platform === 'win32'
+  ? `${dirname(process.execPath)};${process.env.PATH || ''}`
+  : `${dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}` });
 export const firstPort = 18400;
 export const lastPort = 19499;
 export const catalog = 'accounts.json';
@@ -23,11 +27,13 @@ export function readEnvironment(value) {
   return { proxyPort: value.proxyPort, locale: value.locale, timezone: value.timezone };
 }
 
-export const validId = (id) => typeof id === 'string' && id.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/.test(id);
+export const validId = (id) => typeof id === 'string' && id.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/.test(id) &&
+  !(process.platform === 'win32' && /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id));
 
 // Resolve the containing directory without following a pool-root symlink.
 export function poolRoot(root) {
   const absolute = resolve(root);
+  if (process.platform === 'win32' && absolute.toLowerCase() !== defaultRoot.toLowerCase()) throw Error('Windows 只支持本用户私有数据目录');
   let parent;
   try {
     parent = realpathSync(dirname(absolute));
@@ -46,7 +52,7 @@ export function poolRoot(root) {
 export function privateDirectory(path) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat) return false;
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o700) {
+  if (!stat.isDirectory() || !privateAccess(path,stat,0o700)) {
     throw new Error(`目录须由当前用户拥有、权限为 700，且不能是符号链接：${path}`);
   }
   return true;
@@ -66,7 +72,7 @@ export function readAccounts(root = defaultRoot) {
   let rows;
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o600) {
+    if (!stat.isFile() || !privateAccess(join(directory,catalog),stat,0o600)) {
       throw new Error('账号清单须为当前用户拥有、权限为 600 的普通文件。');
     }
     try {

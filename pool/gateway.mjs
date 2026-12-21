@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { teamFastBody } from './team-fast.mjs';
 import { parseRequest, clientKey, respond, upstreamHeaders, digest } from './request-context.mjs';
 import { requestTelemetry } from './request-telemetry.mjs';
@@ -46,7 +47,7 @@ async function readErrorBody(incoming) {
 
 function privateDir(path) {
   const s = lstatSync(path);
-  if (!s.isDirectory() || s.uid !== process.getuid() || (s.mode & 0o777) !== 0o700) throw new Error('账号目录权限无效');
+  if (!s.isDirectory() || !privateAccess(path,s,0o700,0o777)) throw new Error('账号目录权限无效');
 }
 
 export function readBackendKey(root, id) {
@@ -57,7 +58,7 @@ export function readBackendKey(root, id) {
   const fd = openSync(join(root, 'accounts', id, 'client.key'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const s = fstatSync(fd);
-    if (!s.isFile() || s.uid !== process.getuid() || (s.mode & 0o777) !== 0o600 || s.size > 65) throw new Error('账号密钥文件无效');
+    if (!s.isFile() || !privateAccess(join(root,'accounts',id,'client.key'),s,0o600,0o777) || s.size > 65) throw new Error('账号密钥文件无效');
     const key = readFileSync(fd, 'utf8').trim();
     if (!keyPattern.test(key)) throw new Error('账号密钥格式无效');
     return key;
@@ -856,6 +857,10 @@ export function gateway({
       }
       const upstream = request({
         hostname: '127.0.0.1', port: row.port, path: upstreamPath, method: req.method,
+        ...(process.platform === 'win32' && !messages && { createConnection: (_options, callback) => {
+          if (!connectExecutor) return callback(new Error('执行器归属不可用'));
+          connectExecutor(row,callback);
+        }}),
         ...(messages && { createConnection: (_options, callback) => {
           connectExecutor(row, (err, socket) => {
             try {
@@ -1134,6 +1139,7 @@ export function gateway({
   // Publish upstream limits immediately. Other faults belong to the lease;
   // recording them in the transport as well would bypass its version check.
   const makeProbe = (mode, recovery = false) => createQualityProbe({
+    connectExecutor: process.platform === 'win32' ? connectExecutor : undefined,
     // Recovery checks follow the account default; quality comparisons stay neutral.
     recoveryBody: recovery && root ? (id, owner, body) => teamFastBody(root, id, owner, body) : undefined,
     accounts, backendKey, now, capture: health.capture, beginLimit: health.beginLimit,

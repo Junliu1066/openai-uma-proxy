@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { requireWorkspace } from './workspace-claims.mjs';
@@ -7,7 +8,7 @@ const limitBytes = 64 * 1024;
 export function readCredential(root, id) {
   const directory = join(root, 'accounts', id, 'auth');
   const info = lstatSync(directory, { throwIfNoEntry: false });
-  if (!info?.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) !== 0) {
+  if (!info?.isDirectory() || !privateAccess(directory,info,0,0o077)) {
     throw new Error('凭证目录不安全或不存在');
   }
   const names = readdirSync(directory).filter(name => name.endsWith('.json'));
@@ -23,7 +24,7 @@ export function readCredential(root, id) {
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0 || stat.size > limitBytes) {
+    if (!stat.isFile() || !privateAccess(path,stat,0,0o077) || stat.size > limitBytes) {
       throw new Error('凭证文件不安全');
     }
     const credential = JSON.parse(readFileSync(fd, 'utf8'));

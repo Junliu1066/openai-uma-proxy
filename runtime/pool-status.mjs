@@ -7,6 +7,15 @@ import { once } from 'node:events';
 // state on demand. A stopped resident cannot leave a stale "healthy" snapshot.
 const socketPath = root => join(root, 'pool-status.sock');
 
+// Windows hosts both services in one process. Don't expose a named pipe
+// with an inherited, potentially machine-wide ACL for paid recovery actions.
+const snapshots = new Map(), recoveries = new Map();
+function register(registry, root, fn) {
+  if (registry.has(root)) throw Error('重复注册常驻通道');
+  registry.set(root, fn);
+  return { close(done) { if (registry.get(root) === fn) registry.delete(root); done(); } };
+}
+
 async function listenPrivate(path, server) {
   if (Buffer.byteLength(path) > 103) throw new Error('号池状态目录路径过长');
   // Only the owner of the already-bound gateway port reaches this point.
@@ -18,6 +27,7 @@ async function listenPrivate(path, server) {
 }
 
 export function servePoolStatus(root, snapshot) {
+  if (process.platform === 'win32') return register(snapshots, root, snapshot);
   return listenPrivate(socketPath(root), createServer(socket => {
     socket.on('error', () => socket.destroy());
     socket.setTimeout(1500, () => socket.destroy());
@@ -40,6 +50,7 @@ async function readMessage(socket) {
 }
 
 export function serveRecovery(root, recover) {
+  if (process.platform === 'win32') return register(recoveries, root, recover);
   return listenPrivate(recoveryPath(root), createServer(async socket => {
     socket.on('error', () => socket.destroy());
     socket.setTimeout(1500, () => socket.destroy());
@@ -52,6 +63,11 @@ export function serveRecovery(root, recover) {
 }
 
 export async function requestRecovery(root, id, model) {
+  if (process.platform === 'win32') {
+    const recover = recoveries.get(root);
+    if (!recover) throw Error('常驻网关未运行');
+    return structuredClone(await recover(id, model));
+  }
   const socket = createConnection(recoveryPath(root));
   socket.setTimeout(20000, () => socket.destroy(new Error('复测结果读取超时')));
   try {
@@ -61,6 +77,7 @@ export async function requestRecovery(root, id, model) {
 }
 
 export async function readPoolStatus(root) {
+  if (process.platform === 'win32') return structuredClone(snapshots.get(root)?.() ?? null);
   const socket = createConnection(socketPath(root));
   socket.setTimeout(1000, () => socket.destroy(new Error('状态读取超时')));
   try {

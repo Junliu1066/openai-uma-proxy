@@ -55,7 +55,7 @@ function record(row) {
   if (row.group === null) {
     try {
       const stat = lstatSync(join(root, 'groups.json'), { throwIfNoEntry: false });
-      if (stat) privateFile(stat);
+      if (stat) privateFile(stat,join(root,'groups.json'));
       const match = readGroups(root).find(g => g.members.includes(row.account));
       row.group = !match ? '未分组' : typeof match.name === 'string' && match.name.length <= 60 ? match.name : null;
     } catch {

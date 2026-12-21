@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { constants, openSync, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -19,9 +20,10 @@ function privateStore(root, namespace, filename) {
   const limit = 2 * 1024 * 1024;
   function privateDir(path) {
     const st = lstatSync(path);
-    if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o7777) !== 0o700) throw Error('unsafe health directory');
+    if (!st.isDirectory() || !privateAccess(path,st,0o700,0o7777)) throw Error('unsafe health directory');
   }
   function syncDir(path) {
+    if (process.platform === 'win32') return; // Node cannot fsync Windows directories; files are flushed before rename.
     const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { fsyncSync(fd); } finally { closeSync(fd); }
   }
@@ -54,7 +56,7 @@ function privateStore(root, namespace, filename) {
     const fd = openSync(state, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const st = fstatSync(fd);
-      if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o7777) !== 0o600 || st.nlink !== 1 || st.size > limit) throw Error('unsafe health state');
+      if (!st.isFile() || !privateAccess(state,st,0o600,0o7777) || st.nlink !== 1 || st.size > limit) throw Error('unsafe health state');
       const data = JSON.parse(readFileSync(fd, 'utf8'));
       if (data?.version !== 1 || !Array.isArray(data.rows)) throw Error('invalid health state');
       return data.rows;

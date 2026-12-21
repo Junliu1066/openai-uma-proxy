@@ -1,0 +1,49 @@
+--- a/internal/runtime/executor/helps/local_cache.go
++++ b/internal/runtime/executor/helps/local_cache.go
+@@ -1,3 +1,5 @@
++//go:build !windows
++
+ package helps
+ 
+ import (
+--- a/internal/runtime/executor/helps/local_cache_test.go
++++ b/internal/runtime/executor/helps/local_cache_test.go
+@@ -1,3 +1,5 @@
++//go:build !windows
++
+ package helps
+ 
+ import (
+--- /dev/null
++++ b/internal/runtime/executor/helps/local_cache_windows.go
+@@ -0,0 +1,11 @@
++package helps
++
++import (
++	"context"
++	"net/http"
++)
++
++// No POSIX trace file on Windows. Never forward the private trace header.
++func RecordLocalCache(_ context.Context, _ http.Header, outgoing http.Header, _ []byte) {
++	outgoing.Del("X-Local-Cache-At")
++}
+--- /dev/null
++++ b/internal/runtime/executor/helps/local_cache_windows_test.go
+@@ -0,0 +1,16 @@
++package helps
++
++import (
++	"context"
++	"net/http"
++	"testing"
++)
++
++func TestLocalCacheFile(t *testing.T) {
++	h := http.Header{}
++	h.Set("X-Local-Cache-At", "42")
++	RecordLocalCache(context.Background(), nil, h, nil)
++	if h.Get("X-Local-Cache-At") != "" {
++		t.Fatal("local header leaked")
++	}
++}

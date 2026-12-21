@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { linkSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { assertIdentityTransition } from './identity-guard.mjs';
@@ -10,12 +11,12 @@ export { claims, matches, mismatch, requireWorkspace, samePlan } from './workspa
 
 function readSingle(dir, optional = false) {
   const stat = lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw Error('授权目录权限异常');
+  if (!stat.isDirectory() || !privateAccess(dir,stat,0,0o077)) throw Error('授权目录权限异常');
   const files = readdirSync(dir).filter(name => name.endsWith('.json'));
   if (optional && !files.length) return null;
   if (files.length !== 1) throw Error('需要唯一授权记录');
   const path = join(dir, files[0]), info = lstatSync(path);
-  if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077) || info.size > 65536) throw Error('授权文件异常');
+  if (!info.isFile() || !privateAccess(path,info,0,0o077) || info.size > 65536) throw Error('授权文件异常');
   return { path, record: JSON.parse(readFileSync(path, 'utf8')) };
 }
 

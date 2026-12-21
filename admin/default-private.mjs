@@ -1,4 +1,22 @@
 import { spawn } from 'node:child_process';
+import { join } from 'node:path';
+
+// Never interpolate a callback or authorization URL into shell source or argv.
+export async function openWindowsDefault(url) {
+  const target = URL.parse(url);
+  if (target?.origin !== 'https://auth.openai.com' || target.pathname !== '/oauth/authorize' ||
+      target.username || target.password || target.hash || process.platform !== 'win32') return false;
+  return new Promise(resolve => {
+    const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const child = spawn(ps, ['-NoProfile','-NonInteractive','-Command',
+      "$ErrorActionPreference='Stop'; Start-Process -FilePath ([Console]::In.ReadToEnd())"],
+    {stdio:['pipe','ignore','ignore'],windowsHide:true,timeout:15000});
+    child.once('error', () => resolve(false));
+    child.once('close', code => resolve(code === 0));
+    child.stdin.on('error', () => resolve(false));
+    child.stdin.end(target.href);
+  });
+}
 
 // Launch Services resolves HTTPS without navigating. Pass the URL over stdin, not the clipboard.
 const script = `ObjC.import('AppKit');

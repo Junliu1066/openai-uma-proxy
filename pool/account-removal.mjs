@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { catalogRevision, poolRoot, privateDirectory, requireAccount } from './account-catalog.mjs';
 import { withWriteLock } from './account-writer.mjs';
 import { assertRemovable } from './identity-guard.mjs';
@@ -43,7 +44,7 @@ function credentialFiles(dir) {
         for (const entry of readdirSync(claim)) {
           const receipt = join(claim, entry);
           const info = lstatSync(receipt);
-          if (!/^(receipt|[.]receipt-[0-9]+)$/.test(entry) || !info.isFile() || info.uid !== process.getuid()) throw unknown();
+          if (!/^(receipt|[.]receipt-[0-9]+)$/.test(entry) || !info.isFile() || !privateAccess(receipt,info,0,0)) throw unknown();
           files.push(receipt);
         }
         directories.push(claim);
@@ -51,7 +52,7 @@ function credentialFiles(dir) {
       directories.push(path);
       continue;
     }
-    if (!/\.json(?:\.lock)?$/.test(name) || !stat.isFile() || stat.uid !== process.getuid()) throw unknown();
+    if (!/\.json(?:\.lock)?$/.test(name) || !stat.isFile() || !privateAccess(path,stat,0,0)) throw unknown();
     files.push(path);
   }
   return { files, directories };

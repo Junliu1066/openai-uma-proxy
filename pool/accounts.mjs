@@ -16,6 +16,9 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const localScript = join(projectDir, 'local.sh');
+// The standalone macOS login distribution does not ship Windows dependencies.
+const windows = process.platform === 'win32' ? await import('../windows/bridge.mjs') : null;
+const storage = windows && await import('./private-fs.mjs');
 const usage = '用法：node pool/accounts.mjs [--root PATH] list | slots | add ID... | enable ID... | disable ID... | remove ID | login ID | serve ID | bind ID PROXY_PORT LOCALE TIMEZONE | sync-egress | check-egress | verify-egress [ID...] | auto-ip [--dry-run] [ID...]';
 const exec = promisify(execFile);
 
@@ -79,10 +82,11 @@ function assignSlots(rows, slots, ids = null) {
 }
 
 async function probeIp(proxy, observer = defaultObserver) {
-  const { stdout } = await exec('/usr/bin/curl', [
+  const curl = process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows','System32','curl.exe') : '/usr/bin/curl';
+  const { stdout } = await exec(curl, [
     '-q', '--silent', '--show-error', '--fail', '--max-time', '10', '--noproxy', '',
     '--proxy', proxy, observer,
-  ], { maxBuffer: 4096, timeout: 11000 });
+  ], { maxBuffer: 4096, timeout: 11000, windowsHide:true });
   return stdout.trim();
 }
 
@@ -331,6 +335,10 @@ function bridgeArgs(root, id, command) {
 }
 
 function checkAuthorized(root, id) {
+  if (process.platform === 'win32') {
+    if (!windows.windowsAuthorized(root,id)) throw new Error(`账号 ${id} 未通过本地授权记录检查；整批未修改。`);
+    return;
+  }
   const result = spawnSync('/bin/bash', bridgeArgs(root, id, 'check-authorized'), { stdio: 'inherit', env: bridgeEnv() });
   if (result.error) throw result.error;
   if (result.status !== 0) {
@@ -339,7 +347,8 @@ function checkAuthorized(root, id) {
 }
 
 async function runBridge(root, id, command) {
-  const child = spawn('/bin/bash', bridgeArgs(root, id, command), { stdio: 'inherit', env: bridgeEnv() });
+  const child = process.platform === 'win32' ? windows.windowsBridge(root,id,command,{inherit:true})
+    : spawn('/bin/bash', bridgeArgs(root, id, command), { stdio: 'inherit', env: bridgeEnv() });
   const onInterrupt = () => child.kill('SIGINT');
   const onTerminate = () => child.kill('SIGTERM');
   process.on('SIGINT', onInterrupt);
@@ -504,8 +513,10 @@ async function main(args) {
     const [id, port, locale, timezone] = ids;
     const proxyPort = /^[1-9][0-9]{0,4}(?![\s\S])/.test(port) ? Number(port) : NaN;
     const environment = readEnvironment({ proxyPort, locale, timezone });
-    const locales = await exec('/usr/bin/locale', ['-a']);
-    if (!locales.stdout.split(/\r?\n/).includes(locale)) throw new Error('本机没有安装该语言区域。');
+    const supported = process.platform === 'win32'
+      ? Intl.DateTimeFormat.supportedLocalesOf(locale.split('.')[0].replace('_','-')).length === 1
+      : (await exec('/usr/bin/locale', ['-a'])).stdout.split(/\r?\n/).includes(locale);
+    if (!supported) throw new Error('本机没有安装该语言区域。');
     await withWriteLock(root, rows => {
       const row = requireAccount(rows, id);
       const dir = join(root, 'accounts');
@@ -623,6 +634,7 @@ async function main(args) {
       if (!account.environment) throw new Error(`账号 ${id} 尚未绑定独立出口，无法启动。`);
       return runBridge(root, id, 'serve');
     }
+    if (process.platform === 'win32') return runBridge(root, id, 'login-manual');
     const accountsDir = join(root, 'accounts');
     createPrivateDirectory(accountsDir);
     if (!privateDirectory(join(accountsDir, id))) {
@@ -672,7 +684,7 @@ export async function importSub2Account(root, account, select, { preview = false
       for (const name of readdirSync(auth).filter(n => n.endsWith('.json'))) {
         const path = join(auth, name);
         const stat = lstatSync(path);
-        if (!stat.isFile() || stat.uid !== process.getuid()) return failed('已有凭据文件不安全，无法查重');
+        if (!stat.isFile() || (windows ? !storage.privateFile(path) : stat.uid !== process.getuid())) return failed('已有凭据文件不安全，无法查重');
         let old;
         try { old = JSON.parse(readFileSync(path, 'utf8')); }
         catch { return failed('已有凭据无法读取，无法查重'); }

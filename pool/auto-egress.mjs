@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { spawn } from 'node:child_process';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ export class ExitError extends Error {}
 export function automatic(root) {
   const info = lstatSync(join(root, 'auto-egress.json'), { throwIfNoEntry: false });
   if (!info) return false;
-  if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077)) {
+  if (!info.isFile() || !privateAccess(join(root,'auto-egress.json'),info,0,0o077)) {
     throw new ExitError('自动出口配置须为本人私有文件');
   }
   return true;

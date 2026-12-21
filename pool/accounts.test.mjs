@@ -81,6 +81,7 @@ function offlineLoginProject(temporary, root, stub) {
   const moduleCopy = join(project, 'pool', 'accounts.mjs');
   copyFileSync(modulePath, moduleCopy);
   for (const name of [
+    'private-access', 'private-fs',
     'auto-egress', 'exit-ip', 'workspace-identity', 'workspace-claims', 'account-catalog',
     'account-writer', 'account-authorization', 'account-identity', 'account-removal', 'identity-guard', 'health',
     'health-store', 'fault-policy', 'observe', 'messages-observer', 'response-metadata',

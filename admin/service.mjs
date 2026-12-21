@@ -10,7 +10,7 @@ import { createCoordinator } from './action-coordinator.mjs';
 import { createActions } from './actions.mjs';
 import { activeLogin, createAuthorization } from './authorization.mjs';
 import { launchCodex } from './codex-launch.mjs';
-import { openDefaultPrivate } from './default-private.mjs';
+import { openDefaultPrivate, openWindowsDefault } from './default-private.mjs';
 import { createDesktopService } from './desktop-service.mjs';
 import { createDiagnostics } from './diagnostics.mjs';
 import { createRemoval } from './removal.mjs';
@@ -46,15 +46,19 @@ export function createAdminService({
   backendKey = id => readBackendKey(root, id),
   checkAuthorized = (id, signal) => exited(bridge(root, id, 'check-authorized', signal)),
   startChild = (id, command = 'serve') => bridge(root, id, command),
-  startLogin = id => spawn(process.execPath, [accountsCli, '--root', root, 'login', id], { stdio: ['pipe', 'pipe', 'pipe'] }),
-  startReauthorization = id => spawn('/bin/bash', [localScript, '--pool-account', root, id, 'reauthorize'], {
+  startLogin = id => process.platform === 'win32' ? bridge(root,id,'login-manual')
+    : spawn(process.execPath, [accountsCli, '--root', root, 'login', id], { stdio: ['pipe', 'pipe', 'pipe'] }),
+  startReauthorization = id => process.platform === 'win32' ? bridge(root,id,'reauthorize')
+    : spawn('/bin/bash', [localScript, '--pool-account', root, id, 'reauthorize'], {
     stdio: ['pipe', 'pipe', 'pipe'], env: bridgeEnv(),
   }),
   verifyWorkspace = workspaceChoice,
   accountPortFree = portFree,
   openBrowser = openAccountBrowser,
   openIncognito = openDefaultPrivate,
-  openDefaultBrowser = url => exited(spawn('/usr/bin/open', [url], { stdio: 'ignore' })),
+  openDefaultBrowser = url => process.platform === 'win32'
+    ? openWindowsDefault(url)
+    : exited(spawn('/usr/bin/open', [url], { stdio: 'ignore' })),
   now = Date.now,
   readQuota = fetchQuota,
   openCodex = launchCodex,

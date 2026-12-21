@@ -1,4 +1,6 @@
-import { bridgeEnv } from '../pool/account-catalog.mjs';
+import { bridgeEnv, defaultRoot } from '../pool/account-catalog.mjs';
+import { windowsBridge, windowsExecutor } from '../windows/bridge.mjs';
+import { verifiedConnection } from './executor-socket.mjs';
 import { spawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { request } from 'node:http';
@@ -8,10 +10,10 @@ import { fileURLToPath } from 'node:url';
 
 const accountsCli = fileURLToPath(new URL('../pool/accounts.mjs', import.meta.url));
 const localScript = fileURLToPath(new URL('../local.sh', import.meta.url));
-const defaultRoot = fileURLToPath(new URL('../.pool-state', import.meta.url));
 const modelPattern = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
 
 function bridge(root, id, action, signal) {
+  if (process.platform === 'win32') return windowsBridge(root, id, action, { signal });
   return spawn('/bin/bash', [localScript, '--pool-account', root, id, action], { stdio: 'ignore', env: bridgeEnv(), signal });
 }
 
@@ -22,7 +24,7 @@ function exited(child) {
   });
 }
 
-function loopbackRequest(port, path, { key, body, timeout = 3000, extraHeaders = {}, cancel } = {}) {
+function loopbackRequest(port, path, { key, body, timeout = 3000, extraHeaders = {}, cancel } = {}, platform = process.platform) {
   const headers = { ...extraHeaders };
   if (key) headers.authorization = `Bearer ${key}`;
   if (body) Object.assign(headers, {
@@ -31,7 +33,18 @@ function loopbackRequest(port, path, { key, body, timeout = 3000, extraHeaders =
   return new Promise((resolve, reject) => {
     const deadline = AbortSignal.timeout(timeout);
     const signal = cancel ? AbortSignal.any([deadline, cancel]) : deadline;
-    const outgoing = request({ hostname: '127.0.0.1', port, path, method: body ? 'POST' : 'GET', headers, signal, agent: false }, resolve);
+    // agent:false would install a fresh Agent and bypass the verified connection.
+    // Internal probes go to this process's gateway, never to an arbitrary external instance.
+    const transport = platform === 'win32' && key ? {
+      createConnection(_options, callback) {
+        const internal = /^(?:probe|quality|launchcheck)\./.test(key);
+        const child = windowsExecutor(port,key);
+        const live = () => !signal.aborted && (internal || (child && !child.killed && child.exitCode === null &&
+          child.signalCode === null && windowsExecutor(port,key) === child));
+        verifiedConnection(port, internal ? process.pid : child?.pid, live, callback, platform);
+      },
+    } : { agent:false };
+    const outgoing = request({ hostname: '127.0.0.1', port, path, method: body ? 'POST' : 'GET', headers, signal, ...transport }, resolve);
     outgoing.once('error', reject);
     outgoing.end(body);
   });

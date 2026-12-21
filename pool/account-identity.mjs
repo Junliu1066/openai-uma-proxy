@@ -1,3 +1,4 @@
+import { privateAccess } from './private-access.mjs';
 import { poolRoot, privateDirectory, proxyFor, readAccounts, requireAccount, validId } from './account-catalog.mjs';
 import { claims as tokenClaims, requireWorkspace, valid } from './workspace-claims.mjs';
 import { createHash } from 'node:crypto';
@@ -15,7 +16,7 @@ export function authorizationRecord(dir) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.uid !== BigInt(process.getuid()) || (stat.mode & 0o7777n) !== 0o600n ||
+    if (!stat.isFile() || !privateAccess(path,stat,0o600,0o7777) ||
         stat.nlink !== 1n || stat.size > 1024n * 1024n) throw new ReauthorizationError('授权文件不安全。');
     const raw = readFileSync(fd, 'utf8');
     const record = JSON.parse(raw);
